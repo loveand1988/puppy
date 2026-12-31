@@ -15,20 +15,3132 @@ jobs:
       - name: 拉取仓库文件
         uses: actions/checkout@v4
 
-      - name: 自动解压最新源码包
+      - name: 解压基础源码包
         run: |
           command -v unzip >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zip unzip)
           if [ ! -f "build.sh" ]; then
             z=$(ls -1v *.zip 2>/dev/null | tail -n 1 || true)
             if [ -n "$z" ]; then
-              echo "正在解压: $z"
+              echo "正在解压基础包: $z"
               unzip -q -o "$z"
+              rm -f *.zip
             fi
           fi
           if [ ! -f "build.sh" ]; then
-            echo "未找到源码压缩包，请先在 Code 页面上传 zip 压缩包"
+            echo "未找到基础源码压缩包"
             exit 1
           fi
+
+      - name: 升级至 1.3.5 工具箱与原生 Vibe 版
+        run: |
+          cat << 'PYEOF' > /tmp/upgrade_135.py
+          import os, re, zipfile
+
+          # 1. AndroidManifest.xml -> 1.3.5
+          with open("AndroidManifest.xml", "r", encoding="utf-8") as f:
+              man = f.read()
+          man = re.sub(r'android:versionCode="[0-9]+"', 'android:versionCode="9"', man)
+          man = re.sub(r'android:versionName="[^"]+"', 'android:versionName="1.3.5"', man)
+          with open("AndroidManifest.xml", "w", encoding="utf-8") as f:
+              f.write(man)
+
+          # 2. Photo.java -> 扩大 PNG 文本块与隐写预算，支持多 Vibe 大体积原图读取
+          with open("src/Photo.java", "r", encoding="utf-8") as f:
+              ph = f.read()
+          ph = ph.replace("int budget = 2 * Api.MB, count = 0;", "int budget = 24 * Api.MB, count = 0;")
+          ph = ph.replace(
+              "if (length <= 0 || length > Api.MB || length > (w * h / 8) - 19) return null;",
+              "if (length <= 0 || length > 8 * Api.MB || length > (w * h / 8) - 19) return null;"
+          )
+          ph = ph.replace("Api.read(gzip, Api.MB)", "Api.read(gzip, 8 * Api.MB)")
+          with open("src/Photo.java", "w", encoding="utf-8") as f:
+              f.write(ph)
+
+          # 3. VibeStore.java -> 完整对齐 NovelAI 官网原生 Vibe 读取、哈希编码解析、本地缓存与导出
+          vibe_store = r'''package studio.mistblue.canvas;
+
+          import android.content.*;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.zip.CRC32;
+          import java.util.zip.InflaterInputStream;
+          import org.json.*;
+
+          final class VibeStore {
+            static File cacheDir;
+
+            static void initCache(File filesDir) {
+              if (filesDir == null) return;
+              cacheDir = new File(filesDir, "vibe_cache");
+              if (!cacheDir.exists()) cacheDir.mkdirs();
+            }
+
+            static class ImportInspect {
+              ArrayList<VibeEntry> vibes = new ArrayList<>();
+              Photo photo;
+              Boolean normalizeFlag;
+            }
+
+            static class VibeEntry {
+              String label;
+              Bitmap thumb;
+              String rawImageB64 = "";
+              String imageHash = "";
+              LinkedHashMap<String, LinkedHashMap<String, String>> encodings = new LinkedHashMap<>();
+              String fixedEncodedB64;
+              String sourceModelKey = "";
+              double infoExtracted = 1.0;
+              double strength = 0.6;
+              boolean preEncoded = false;
+
+              boolean hasRawImage() {
+                return rawImageB64 != null && !rawImageB64.isEmpty();
+              }
+
+              boolean hasEncodingForCurrentSetting(String model) {
+                if ("nai-diffusion-3".equals(model)) return hasRawImage();
+                String mKey = modelToVibeKey(model);
+                LinkedHashMap<String, String> byInfo = encodings.get(mKey);
+                if (hasRawImage()) {
+                  if (findMatchingKey(byInfo, infoExtracted) != null) return true;
+                  return readDiskCache(imageHash, mKey, infoExtracted) != null;
+                }
+                return (byInfo != null && !byInfo.isEmpty())
+                    || encodings.containsKey("any")
+                    || (fixedEncodedB64 != null && !fixedEncodedB64.isEmpty());
+              }
+
+              boolean isModelMismatched(String model) {
+                if ("nai-diffusion-3".equals(model)) return !hasRawImage();
+                if (hasRawImage()) return false;
+                if (encodings.isEmpty()) return fixedEncodedB64 == null || fixedEncodedB64.isEmpty();
+                if (encodings.containsKey("any")) return false;
+                return !encodings.containsKey(modelToVibeKey(model));
+              }
+
+              ArrayList<Double> cachedInfoValues(String model) {
+                ArrayList<Double> out = new ArrayList<>();
+                String mKey = modelToVibeKey(model);
+                LinkedHashMap<String, String> byInfo = encodings.get(mKey);
+                if ((byInfo == null || byInfo.isEmpty()) && !hasRawImage() && !encodings.isEmpty()) {
+                  byInfo = encodings.values().iterator().next();
+                }
+                if (byInfo != null) {
+                  for (String k : byInfo.keySet()) {
+                    try {
+                      double v = Double.parseDouble(k);
+                      boolean exists = false;
+                      for (Double d : out) if (Math.abs(d - v) < 0.006) exists = true;
+                      if (!exists) out.add(v);
+                    } catch (Exception ignored) {
+                    }
+                  }
+                }
+                Collections.sort(out, Collections.reverseOrder());
+                return out;
+              }
+
+              String availableModelsLabel() {
+                if (encodings.isEmpty()) return "当前模型";
+                StringBuilder sb = new StringBuilder();
+                for (String k : encodings.keySet()) {
+                  if ("any".equals(k)) continue;
+                  if (sb.length() > 0) sb.append(" / ");
+                  sb.append(prettyModelKey(k));
+                }
+                return sb.length() == 0 ? "通用预编码" : sb.toString();
+              }
+
+              int suggestedModelIndex() {
+                for (String k : encodings.keySet()) {
+                  int idx = modelIndexFromAny(k);
+                  if (idx >= 0) return idx;
+                }
+                return modelIndexFromAny(sourceModelKey);
+              }
+
+              String resolveEncoding(String model) {
+                if ("nai-diffusion-3".equals(model)) {
+                  return hasRawImage() ? rawImageB64 : null;
+                }
+                String mKey = modelToVibeKey(model);
+                LinkedHashMap<String, String> byInfo = encodings.get(mKey);
+                if (hasRawImage()) {
+                  String hit = findMatchingKey(byInfo, infoExtracted);
+                  if (hit != null) return byInfo.get(hit);
+                  String disk = readDiskCache(imageHash, mKey, infoExtracted);
+                  if (disk != null) {
+                    encodings.computeIfAbsent(mKey, k -> new LinkedHashMap<>()).put(fmtInfo(infoExtracted), disk);
+                    preEncoded = true;
+                    return disk;
+                  }
+                  return null;
+                }
+                if (byInfo == null || byInfo.isEmpty()) byInfo = encodings.get("any");
+                if ((byInfo == null || byInfo.isEmpty()) && !encodings.isEmpty()) {
+                  byInfo = encodings.values().iterator().next();
+                }
+                if (byInfo != null && !byInfo.isEmpty()) {
+                  String best = findClosestKey(byInfo, infoExtracted);
+                  return best != null ? byInfo.get(best) : byInfo.values().iterator().next();
+                }
+                return fixedEncodedB64;
+              }
+            }
+
+            static String fmtInfo(double v) {
+              double clamped = Math.max(0.01, Math.min(1.0, Math.round(v * 100.0) / 100.0));
+              return String.format(Locale.ROOT, "%.2f", clamped);
+            }
+
+            static String findMatchingKey(LinkedHashMap<String, String> map, double target) {
+              if (map == null || map.isEmpty()) return null;
+              for (String k : map.keySet()) {
+                try {
+                  if (Math.abs(Double.parseDouble(k) - target) < 0.006) return k;
+                } catch (Exception ignored) {
+                }
+              }
+              return null;
+            }
+
+            static String findClosestKey(LinkedHashMap<String, String> map, double target) {
+              if (map == null || map.isEmpty()) return null;
+              String best = null;
+              double diff = 999.0;
+              for (String k : map.keySet()) {
+                try {
+                  double d = Math.abs(Double.parseDouble(k) - target);
+                  if (d < diff) {
+                    diff = d;
+                    best = k;
+                  }
+                } catch (Exception ignored) {
+                }
+              }
+              return best != null ? best : map.keySet().iterator().next();
+            }
+
+            static String stripDataUrl(String s) {
+              if (s == null) return "";
+              String t = s.trim();
+              if (t.startsWith("data:") && t.indexOf(',') >= 0) {
+                return t.substring(t.indexOf(',') + 1).trim();
+              }
+              return t;
+            }
+
+            static String sha256Short(String text) {
+              if (text == null || text.isEmpty()) return "";
+              try {
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.US_ASCII));
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 16 && i < digest.length; i++) {
+                  sb.append(String.format(Locale.ROOT, "%02x", digest[i] & 0xff));
+                }
+                return sb.toString();
+              } catch (Exception e) {
+                return Integer.toHexString(text.hashCode());
+              }
+            }
+
+            static void storeEncoded(VibeEntry ve, String model, double info, String encodedB64) {
+              if (encodedB64 == null || encodedB64.isEmpty()) return;
+              String mKey = modelToVibeKey(model);
+              String iKey = fmtInfo(info);
+              ve.encodings.computeIfAbsent(mKey, k -> new LinkedHashMap<>()).put(iKey, encodedB64);
+              ve.preEncoded = true;
+              if (ve.imageHash != null && !ve.imageHash.isEmpty()) {
+                writeDiskCache(ve.imageHash, mKey, info, encodedB64);
+              }
+            }
+
+            static void writeDiskCache(String imgHash, String mKey, double info, String b64) {
+              if (cacheDir == null || imgHash == null || imgHash.isEmpty()) return;
+              try {
+                String fname = imgHash + "_" + mKey + "_" + fmtInfo(info) + ".vibe";
+                Files.write(new File(cacheDir, fname).toPath(), b64.getBytes(StandardCharsets.US_ASCII));
+                File[] all = cacheDir.listFiles();
+                if (all != null && all.length > 80) {
+                  Arrays.sort(all, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                  for (int i = 80; i < all.length; i++) all[i].delete();
+                }
+              } catch (Exception ignored) {
+              }
+            }
+
+            static String readDiskCache(String imgHash, String mKey, double info) {
+              if (cacheDir == null || imgHash == null || imgHash.isEmpty()) return null;
+              try {
+                File f = new File(cacheDir, imgHash + "_" + mKey + "_" + fmtInfo(info) + ".vibe");
+                if (f.isFile()) {
+                  String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.US_ASCII).trim();
+                  if (!s.isEmpty()) return s;
+                }
+              } catch (Exception ignored) {
+              }
+              return null;
+            }
+
+            static void hydrateFromDiskCache(VibeEntry ve) {
+              if (cacheDir == null || ve.imageHash == null || ve.imageHash.isEmpty()) return;
+              File[] files = cacheDir.listFiles((d, n) -> n.startsWith(ve.imageHash + "_") && n.endsWith(".vibe"));
+              if (files == null) return;
+              for (File f : files) {
+                try {
+                  String rest = f.getName().substring(ve.imageHash.length() + 1, f.getName().length() - 5);
+                  int split = rest.lastIndexOf('_');
+                  if (split <= 0) continue;
+                  String mKey = rest.substring(0, split);
+                  String iKey = fmtInfo(Double.parseDouble(rest.substring(split + 1)));
+                  String b64 = new String(Files.readAllBytes(f.toPath()), StandardCharsets.US_ASCII).trim();
+                  if (!b64.isEmpty()) {
+                    ve.encodings.computeIfAbsent(mKey, k -> new LinkedHashMap<>()).put(iKey, b64);
+                    ve.preEncoded = true;
+                  }
+                } catch (Exception ignored) {
+                }
+              }
+            }
+
+            static String normalizeModelKey(String s) {
+              if (s == null) return "";
+              String k = s.trim().toLowerCase(Locale.ROOT);
+              if (k.isEmpty()) return "";
+              if (k.equals("v4-5full") || k.equals("v4.5full") || k.startsWith("nai-diffusion-4-5-full")) return "v4-5full";
+              if (k.equals("v4-5curated") || k.equals("v4.5curated") || k.startsWith("nai-diffusion-4-5-curated")) return "v4-5curated";
+              if (k.equals("v4full") || k.startsWith("nai-diffusion-4-full")) return "v4full";
+              if (k.equals("v4curated") || k.startsWith("nai-diffusion-4-curated")) return "v4curated";
+              if (k.equals("v5full") || k.startsWith("nai-diffusion-5-full")) return "v5full";
+              if (k.equals("v5curated") || k.startsWith("nai-diffusion-5-curated")) return "v5curated";
+              if (k.equals("v3") || k.startsWith("nai-diffusion-3") || k.contains("xl")) return "v3";
+              if (k.contains("4.5") || k.contains("4-5")) return k.contains("curated") ? "v4-5curated" : "v4-5full";
+              if (k.contains("v5")) return k.contains("curated") ? "v5curated" : "v5full";
+              if (k.contains("v4")) return k.contains("curated") ? "v4curated" : "v4full";
+              return k;
+            }
+
+            static String modelToVibeKey(String model) {
+              String k = normalizeModelKey(model);
+              return k.isEmpty() ? "v4-5full" : k;
+            }
+
+            static String prettyModelKey(String key) {
+              switch (normalizeModelKey(key)) {
+                case "v4-5full": return "V4.5 Full";
+                case "v4-5curated": return "V4.5 Curated";
+                case "v4full": return "V4 Full";
+                case "v4curated": return "V4 Curated";
+                case "v5full": return "V5 Full";
+                case "v5curated": return "V5 Curated";
+                case "v3": return "V3";
+                default: return key;
+              }
+            }
+
+            static int modelIndexFromAny(String s) {
+              switch (normalizeModelKey(s)) {
+                case "v4-5full": return 0;
+                case "v4-5curated": return 1;
+                case "v5full": return 2;
+                case "v5curated": return 3;
+                case "v4full": return 4;
+                case "v4curated": return 5;
+                case "v3": return 6;
+                default: return -1;
+              }
+            }
+
+            static Bitmap decodeThumbFromB64(String b64) {
+              if (b64 == null || b64.isEmpty()) return null;
+              try {
+                byte[] raw = Base64.decode(stripDataUrl(b64), Base64.DEFAULT);
+                return Photo.decode(raw, 256);
+              } catch (Exception e) {
+                return null;
+              }
+            }
+
+            static ImportInspect inspectBytes(byte[] data, String fallbackName) throws Exception {
+              ImportInspect out = new ImportInspect();
+              if (data == null || data.length < 4) throw new IOException("文件内容为空");
+              int off = 0;
+              if (data.length >= 3 && (data[0] & 0xff) == 0xEF && (data[1] & 0xff) == 0xBB && (data[2] & 0xff) == 0xBF) {
+                off = 3;
+              }
+              while (off < data.length && Character.isWhitespace(data[off] & 0xff)) off++;
+              if (off < data.length && (data[off] == '{' || data[off] == '[')) {
+                out.vibes.addAll(parseVibeFile(data, fallbackName));
+                return out;
+              }
+              Photo ph = new Photo(data);
+              out.photo = ph;
+              out.vibes.addAll(extractFromPhoto(ph, fallbackName));
+              out.normalizeFlag = extractNormalizeFlag(ph);
+              return out;
+            }
+
+            static ArrayList<VibeEntry> parseVibeFile(byte[] data, String fallbackName) throws Exception {
+              String text = new String(data, StandardCharsets.UTF_8).trim();
+              if (!text.isEmpty() && text.charAt(0) == '\ufeff') text = text.substring(1).trim();
+              ArrayList<VibeEntry> result = new ArrayList<>();
+              if (text.startsWith("[")) {
+                JSONArray arr = new JSONArray(text);
+                for (int i = 0; i < arr.length(); i++) {
+                  JSONObject item = arr.optJSONObject(i);
+                  if (item != null) {
+                    VibeEntry ve = parseSingleVibeObject(item, fallbackName + " #" + (i + 1));
+                    if (ve != null) result.add(ve);
+                  }
+                }
+              } else if (text.startsWith("{")) {
+                JSONObject root = new JSONObject(text);
+                String id = root.optString("identifier", "").toLowerCase(Locale.ROOT);
+                if ("naiv4vibebundle".equals(id) || root.optJSONArray("vibes") != null) {
+                  JSONArray vibes = root.optJSONArray("vibes");
+                  if (vibes == null || vibes.length() == 0) throw new IOException("Vibe 组合包内没有可用数据");
+                  for (int i = 0; i < vibes.length(); i++) {
+                    JSONObject item = vibes.optJSONObject(i);
+                    if (item != null) {
+                      VibeEntry ve = parseSingleVibeObject(item, fallbackName + " #" + (i + 1));
+                      if (ve != null) result.add(ve);
+                    }
+                  }
+                } else {
+                  VibeEntry ve = parseSingleVibeObject(root, fallbackName);
+                  if (ve != null) result.add(ve);
+                }
+              } else {
+                throw new IOException("未能识别的 Vibe 文件格式");
+              }
+              if (result.isEmpty()) throw new IOException("未能从文件中解析出有效的官网 Vibe 数据");
+              return result;
+            }
+
+            static VibeEntry parseSingleVibeObject(JSONObject obj, String fallbackName) {
+              VibeEntry ve = new VibeEntry();
+              String idStr = obj.optString("id", "");
+              String defLabel = !idStr.isEmpty() && idStr.length() >= 6 ? fallbackName + " (" + idStr.substring(0, 6) + ")" : fallbackName;
+              ve.label = obj.optString("name", defLabel).trim();
+              if (ve.label.isEmpty()) ve.label = defLabel;
+
+              ve.rawImageB64 = stripDataUrl(obj.optString("image", ""));
+              String thumbB64 = obj.optString("thumbnail", "");
+              ve.thumb = decodeThumbFromB64(!thumbB64.isEmpty() ? thumbB64 : ve.rawImageB64);
+              if (ve.hasRawImage()) {
+                ve.imageHash = sha256Short(ve.rawImageB64);
+              }
+
+              double defaultInfo = obj.optDouble("information_extracted", 1.0);
+              double defaultStr = obj.optDouble("strength", 0.6);
+              String importModel = normalizeModelKey(obj.optString("model", ""));
+
+              JSONObject importInfo = obj.optJSONObject("importInfo");
+              if (importInfo != null) {
+                defaultInfo = importInfo.optDouble("information_extracted", defaultInfo);
+                defaultStr = importInfo.optDouble("strength", defaultStr);
+                String im = normalizeModelKey(importInfo.optString("model", ""));
+                if (!im.isEmpty()) importModel = im;
+              }
+
+              JSONObject encRoot = obj.optJSONObject("encodings");
+              if (encRoot != null) {
+                for (Iterator<String> mKeys = encRoot.keys(); mKeys.hasNext(); ) {
+                  String rawMKey = mKeys.next();
+                  String normMKey = normalizeModelKey(rawMKey);
+                  if (normMKey.isEmpty()) normMKey = "any";
+                  JSONObject variantMap = encRoot.optJSONObject(rawMKey);
+                  if (variantMap == null) continue;
+                  LinkedHashMap<String, String> parsedMap =
+                      ve.encodings.computeIfAbsent(normMKey, k -> new LinkedHashMap<>());
+
+                  if (variantMap.has("encoding") && variantMap.opt("encoding") instanceof String) {
+                    String b64 = stripDataUrl(variantMap.optString("encoding", ""));
+                    JSONObject params = variantMap.optJSONObject("params");
+                    double info = params != null ? params.optDouble("information_extracted", defaultInfo) : defaultInfo;
+                    if (!b64.isEmpty()) parsedMap.put(fmtInfo(info), b64);
+                    continue;
+                  }
+
+                  for (Iterator<String> iKeys = variantMap.keys(); iKeys.hasNext(); ) {
+                    String entryKey = iKeys.next();
+                    Object val = variantMap.opt(entryKey);
+                    String b64 = "";
+                    double info = defaultInfo;
+                    boolean gotInfo = false;
+                    if (val instanceof JSONObject) {
+                      JSONObject eo = (JSONObject) val;
+                      b64 = stripDataUrl(eo.optString("encoding", eo.optString("b64", "")));
+                      JSONObject params = eo.optJSONObject("params");
+                      if (params != null && params.has("information_extracted")) {
+                        info = params.optDouble("information_extracted", defaultInfo);
+                        gotInfo = true;
+                      } else if (eo.has("information_extracted")) {
+                        info = eo.optDouble("information_extracted", defaultInfo);
+                        gotInfo = true;
+                      }
+                    } else if (val instanceof String) {
+                      b64 = stripDataUrl((String) val);
+                    }
+                    if (!gotInfo) {
+                      try {
+                        double parsedKey = Double.parseDouble(entryKey);
+                        if (parsedKey > 0.0 && parsedKey <= 1.0) info = parsedKey;
+                      } catch (Exception ignored) {
+                      }
+                    }
+                    if (!b64.isEmpty()) parsedMap.put(fmtInfo(info), b64);
+                  }
+                  if (parsedMap.isEmpty()) ve.encodings.remove(normMKey);
+                }
+              } else if (obj.has("encoding") && obj.opt("encoding") instanceof String) {
+                String b64 = stripDataUrl(obj.optString("encoding", ""));
+                if (!b64.isEmpty()) {
+                  String mKey = importModel.isEmpty() ? "any" : importModel;
+                  ve.encodings.computeIfAbsent(mKey, k -> new LinkedHashMap<>()).put(fmtInfo(defaultInfo), b64);
+                }
+              }
+
+              if (ve.hasRawImage()) hydrateFromDiskCache(ve);
+
+              ve.strength = Math.max(-1.0, Math.min(1.0, Math.round(defaultStr * 100.0) / 100.0));
+              ve.infoExtracted = Math.max(0.01, Math.min(1.0, Math.round(defaultInfo * 100.0) / 100.0));
+              ve.sourceModelKey =
+                  !importModel.isEmpty()
+                      ? importModel
+                      : (!ve.encodings.isEmpty() ? ve.encodings.keySet().iterator().next() : "");
+
+              if (!ve.encodings.isEmpty()) {
+                ve.preEncoded = true;
+                if (!ve.hasRawImage()) {
+                  LinkedHashMap<String, String> prefMap = ve.encodings.get(ve.sourceModelKey);
+                  if (prefMap == null || prefMap.isEmpty()) prefMap = ve.encodings.values().iterator().next();
+                  String closest = findClosestKey(prefMap, ve.infoExtracted);
+                  if (closest != null) {
+                    try {
+                      ve.infoExtracted = Double.parseDouble(closest);
+                    } catch (Exception ignored) {
+                    }
+                  }
+                }
+              }
+              return (!ve.encodings.isEmpty() || ve.hasRawImage()) ? ve : null;
+            }
+
+            static JSONObject extractCommentJson(Photo ph) {
+              String text =
+                  ph.raw.optString("parameters", ph.raw.optString("UserComment", ph.raw.optString("Comment", "")));
+              JSONObject p = Photo.asObject(ph.raw.opt("Comment"));
+              if (p.length() == 0) p = Photo.asObject(text);
+              if (p.has("Comment")) p = Photo.asObject(p.opt("Comment"));
+              return p;
+            }
+
+            static Boolean extractNormalizeFlag(Photo ph) {
+              try {
+                JSONObject p = extractCommentJson(ph);
+                if (p.has("normalize_reference_strength_multiple")) {
+                  return Boolean.valueOf(p.optBoolean("normalize_reference_strength_multiple", true));
+                }
+              } catch (Exception ignored) {
+              }
+              return null;
+            }
+
+            static ArrayList<VibeEntry> extractFromPhoto(Photo ph, String labelPrefix) {
+              ArrayList<VibeEntry> list = new ArrayList<>();
+              if (ph == null) return list;
+              try {
+                // 1. 优先检查 PNG 块中是否直接嵌有官方序列化 naiv4vibe / naiv4vibebundle 文档
+                for (Iterator<String> it = ph.raw.keys(); it.hasNext(); ) {
+                  String k = it.next();
+                  if ("Comment".equals(k) || "Description".equals(k) || "Source".equals(k)) continue;
+                  String v = ph.raw.optString(k, "").trim();
+                  if (v.startsWith("{") && (v.contains("naiv4vibe") || v.contains("\"encodings\""))) {
+                    try {
+                      ArrayList<VibeEntry> docVibes = parseVibeFile(v.getBytes(StandardCharsets.UTF_8), labelPrefix);
+                      for (VibeEntry ve : docVibes) {
+                        if (ve.thumb == null) ve.thumb = ph.thumb;
+                      }
+                      if (!docVibes.isEmpty()) return docVibes;
+                    } catch (Exception ignored) {
+                    }
+                  }
+                }
+
+                // 2. 读取 PNG / 透明隐写 Comment 中的 reference_image_multiple (V4/V4.5) 及 reference_image (V3)
+                JSONObject p = extractCommentJson(ph);
+                String rawModel = p.optString("model", ph.raw.optString("Source", ph.fields.optString("model", "")));
+                String srcModel = normalizeModelKey(rawModel);
+                if (srcModel.isEmpty()) srcModel = "any";
+
+                JSONArray refs = p.optJSONArray("reference_image_multiple");
+                JSONArray infos = p.optJSONArray("reference_information_extracted_multiple");
+                JSONArray strs = p.optJSONArray("reference_strength_multiple");
+
+                if (refs != null && refs.length() > 0) {
+                  for (int i = 0; i < Math.min(16, refs.length()); i++) {
+                    String b64 = stripDataUrl(refs.optString(i, ""));
+                    if (b64.isEmpty()) continue;
+                    double info = infos != null ? infos.optDouble(i, 1.0) : 1.0;
+                    double str = strs != null ? strs.optDouble(i, 0.6) : 0.6;
+                    list.add(buildPhotoExtractedEntry(ph, labelPrefix, i + 1, b64, srcModel, info, str));
+                  }
+                } else if (!p.optString("reference_image", "").isEmpty()) {
+                  String b64 = stripDataUrl(p.optString("reference_image", ""));
+                  double info = p.optDouble("reference_information_extracted", 1.0);
+                  double str = p.optDouble("reference_strength", 0.6);
+                  list.add(buildPhotoExtractedEntry(ph, labelPrefix, 1, b64, srcModel, info, str));
+                }
+              } catch (Exception ignored) {
+              }
+              return list;
+            }
+
+            static VibeEntry buildPhotoExtractedEntry(
+                Photo ph, String prefix, int idx, String b64, String srcModel, double info, double str) {
+              VibeEntry ve = new VibeEntry();
+              ve.infoExtracted = Math.max(0.01, Math.min(1.0, Math.round(info * 100.0) / 100.0));
+              ve.strength = Math.max(-1.0, Math.min(1.0, Math.round(str * 100.0) / 100.0));
+              ve.sourceModelKey = srcModel;
+              Bitmap maybeImg = "v3".equals(srcModel) ? decodeThumbFromB64(b64) : null;
+              if (maybeImg != null) {
+                ve.label = prefix + " · 内嵌参考图 #" + idx;
+                ve.thumb = maybeImg;
+                ve.rawImageB64 = b64;
+                ve.imageHash = sha256Short(b64);
+                ve.preEncoded = false;
+                hydrateFromDiskCache(ve);
+              } else {
+                ve.label = prefix + " · 官网内嵌Vibe #" + idx;
+                ve.thumb = ph.thumb;
+                ve.preEncoded = true;
+                ve.encodings.computeIfAbsent(srcModel, k -> new LinkedHashMap<>()).put(fmtInfo(ve.infoExtracted), b64);
+              }
+              return ve;
+            }
+
+            static JSONObject buildVibeJson(VibeEntry ve, String currentModel, boolean encodingsOnly) throws Exception {
+              JSONObject encObj = new JSONObject();
+              for (Map.Entry<String, LinkedHashMap<String, String>> me : ve.encodings.entrySet()) {
+                String mKey = "any".equals(me.getKey()) ? modelToVibeKey(currentModel) : me.getKey();
+                JSONObject variants = encObj.optJSONObject(mKey);
+                if (variants == null) {
+                  variants = new JSONObject();
+                  encObj.put(mKey, variants);
+                }
+                for (Map.Entry<String, String> ie : me.getValue().entrySet()) {
+                  double infoVal = ve.infoExtracted;
+                  try {
+                    infoVal = Double.parseDouble(ie.getKey());
+                  } catch (Exception ignored) {
+                  }
+                  String cacheHash = sha256Short(mKey + ":" + fmtInfo(infoVal) + ":" + ie.getValue());
+                  JSONObject record =
+                      new JSONObject()
+                          .put("encoding", ie.getValue())
+                          .put("params", new JSONObject().put("information_extracted", infoVal));
+                  variants.put(cacheHash, record);
+                }
+              }
+              if (encObj.length() == 0 && !ve.hasRawImage()) {
+                throw new IOException("该条目尚未生成官网 Vibe 编码，请先生成一次后再导出");
+              }
+              boolean includeImage = !encodingsOnly && ve.hasRawImage();
+              JSONObject root =
+                  new JSONObject()
+                      .put("identifier", "naiv4vibe")
+                      .put("version", 1)
+                      .put("type", includeImage ? "image" : "encoding")
+                      .put("id", !ve.imageHash.isEmpty() ? ve.imageHash : UUID.randomUUID().toString())
+                      .put("name", ve.label)
+                      .put("createdAt", System.currentTimeMillis())
+                      .put("encodings", encObj)
+                      .put(
+                          "importInfo",
+                          new JSONObject()
+                              .put("model", modelToVibeKey(currentModel))
+                              .put("information_extracted", ve.infoExtracted)
+                              .put("strength", ve.strength));
+              if (includeImage) {
+                root.put("image", ve.rawImageB64);
+              }
+              if (!encodingsOnly && ve.thumb != null) {
+                ByteArrayOutputStream tOut = new ByteArrayOutputStream();
+                if (ve.thumb.compress(Bitmap.CompressFormat.PNG, 90, tOut)) {
+                  root.put("thumbnail", "data:image/png;base64," + Base64.encodeToString(tOut.toByteArray(), 2));
+                }
+              }
+              return root;
+            }
+
+            static void exportNaiv4Vibe(Context ctx, VibeEntry ve, String model) throws Exception {
+              exportNaiv4Vibe(ctx, ve, model, false);
+            }
+
+            static void exportNaiv4Vibe(Context ctx, VibeEntry ve, String model, boolean encodingsOnly) throws Exception {
+              JSONObject root = buildVibeJson(ve, model, encodingsOnly);
+              saveDownloadFile(ctx, "Vibe_" + System.currentTimeMillis() + ".naiv4vibe", root.toString(2));
+            }
+
+            static void exportVibeBundle(Context ctx, List<VibeEntry> list, String model, boolean encodingsOnly)
+                throws Exception {
+              if (list == null || list.isEmpty()) throw new IOException("当前没有可导出的 Vibe");
+              JSONArray arr = new JSONArray();
+              for (VibeEntry ve : list) arr.put(buildVibeJson(ve, model, encodingsOnly));
+              JSONObject bundle =
+                  new JSONObject()
+                      .put("identifier", "naiv4vibebundle")
+                      .put("version", 1)
+                      .put("vibes", arr);
+              saveDownloadFile(ctx, "VibeBundle_" + System.currentTimeMillis() + ".naiv4vibebundle", bundle.toString(2));
+            }
+
+            static void saveDownloadFile(Context ctx, String fileName, String text) throws Exception {
+              byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+              ContentResolver cr = ctx.getContentResolver();
+              ContentValues cv = new ContentValues();
+              cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+              cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+              cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/小狗画室");
+              Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+              if (uri == null) throw new IOException("无法写入下载目录");
+              try (OutputStream out = cr.openOutputStream(uri)) {
+                if (out == null) throw new IOException("无法打开输出流");
+                out.write(bytes);
+              }
+            }
+
+            static byte[] sanitizePng(byte[] pngBytes, int stripMode) {
+              if (stripMode <= 0 || pngBytes == null || pngBytes.length < 16) return pngBytes;
+              boolean isPng =
+                  (pngBytes[0] & 0xFF) == 0x89
+                      && pngBytes[1] == 'P'
+                      && pngBytes[2] == 'N'
+                      && pngBytes[3] == 'G';
+              if (!isPng) return pngBytes;
+
+              try {
+                if (stripMode == 2) {
+                  Bitmap bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
+                  if (bmp == null) return pngBytes;
+                  Bitmap clean = Bitmap.createBitmap(bmp.getWidth(), bmp.getHeight(), Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(clean);
+                  c.drawColor(Color.WHITE);
+                  c.drawBitmap(bmp, 0, 0, null);
+                  bmp.recycle();
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  clean.compress(Bitmap.CompressFormat.PNG, 100, out);
+                  clean.recycle();
+                  return out.toByteArray();
+                }
+
+                ByteArrayOutputStream rebuilt = new ByteArrayOutputStream();
+                rebuilt.write(pngBytes, 0, 8);
+                int p = 8;
+                while (p <= pngBytes.length - 12) {
+                  int len = ByteBuffer.wrap(pngBytes, p, 4).getInt();
+                  if (len < 0 || len > pngBytes.length - p - 12) break;
+                  String type = new String(pngBytes, p + 4, 4, StandardCharsets.US_ASCII);
+                  int start = p + 8, end = start + len;
+                  int next = end + 4;
+                  if ("tEXt".equals(type) || "zTXt".equals(type) || "iTXt".equals(type)) {
+                    int split = start;
+                    while (split < end && pngBytes[split] != 0) split++;
+                    if (split < end) {
+                      String key = new String(pngBytes, start, split - start, StandardCharsets.ISO_8859_1);
+                      if (key.toLowerCase(Locale.ROOT).contains("vibe")) {
+                        p = next;
+                        continue;
+                      }
+                      if ("Comment".equals(key) || "parameters".equals(key)) {
+                        int a = split + 1;
+                        boolean compress = "zTXt".equals(type);
+                        if (compress) a++;
+                        if ("iTXt".equals(type) && a + 2 <= end) {
+                          compress = pngBytes[a] == 1;
+                          a += 2;
+                          while (a < end && pngBytes[a] != 0) a++;
+                          a++;
+                          while (a < end && pngBytes[a] != 0) a++;
+                          a++;
+                        }
+                        if (a < end) {
+                          byte[] rawData;
+                          if (compress) {
+                            try (InflaterInputStream inf =
+                                new InflaterInputStream(new ByteArrayInputStream(pngBytes, a, end - a))) {
+                              rawData = Api.read(inf, 16 * Api.MB);
+                            }
+                          } else {
+                            rawData = Arrays.copyOfRange(pngBytes, a, end);
+                          }
+                          String cleanedText = stripVibeFromJsonText(new String(rawData, StandardCharsets.UTF_8));
+                          byte[] keyBytes = key.getBytes(StandardCharsets.ISO_8859_1);
+                          byte[] valBytes = cleanedText.getBytes(StandardCharsets.UTF_8);
+                          ByteArrayOutputStream chunkData = new ByteArrayOutputStream();
+                          chunkData.write("tEXt".getBytes(StandardCharsets.US_ASCII));
+                          chunkData.write(keyBytes);
+                          chunkData.write(0);
+                          chunkData.write(valBytes);
+                          byte[] cd = chunkData.toByteArray();
+                          rebuilt.write(ByteBuffer.allocate(4).putInt(cd.length - 4).array());
+                          rebuilt.write(cd);
+                          CRC32 crc = new CRC32();
+                          crc.update(cd);
+                          rebuilt.write(ByteBuffer.allocate(4).putInt((int) crc.getValue()).array());
+                          p = next;
+                          continue;
+                        }
+                      }
+                    }
+                  }
+                  rebuilt.write(pngBytes, p, next - p);
+                  p = next;
+                }
+                return rebuilt.toByteArray();
+              } catch (Exception e) {
+                return pngBytes;
+              }
+            }
+
+            static String stripVibeFromJsonText(String text) {
+              try {
+                JSONObject j = new JSONObject(text);
+                String[] vibeKeys = {
+                  "reference_image",
+                  "reference_information_extracted",
+                  "reference_strength",
+                  "reference_image_multiple",
+                  "reference_information_extracted_multiple",
+                  "reference_strength_multiple",
+                  "normalize_reference_strength_multiple",
+                  "director_reference_images",
+                  "director_reference_descriptions",
+                  "director_reference_information_extracted",
+                  "director_reference_strength_values",
+                  "director_reference_secondary_strength_values"
+                };
+                for (String k : vibeKeys) j.remove(k);
+                if (j.has("Comment")) {
+                  JSONObject inner = Photo.asObject(j.opt("Comment"));
+                  if (inner.length() > 0) {
+                    for (String k : vibeKeys) inner.remove(k);
+                    j.put("Comment", inner.toString());
+                  }
+                }
+                return j.toString();
+              } catch (Exception e) {
+                return text;
+              }
+            }
+          }
+          '''
+          vibe_store = "\n".join(line[10:] if line.startswith("          ") else line for line in vibe_store.splitlines())
+          with open("src/VibeStore.java", "w", encoding="utf-8") as f:
+              f.write(vibe_store.lstrip() + "\n")
+
+          # 4. Api.java -> 接入 VibeStore.storeEncoded 本地持久化缓存
+          with open("src/Api.java", "r", encoding="utf-8") as f:
+              api = f.read()
+          old_api_cache = '''        if (payload != null && !payload.equals(ve.rawImageB64)) {
+                    String mKey = VibeStore.modelToVibeKey(model);
+                    ve.encodings
+                        .computeIfAbsent(mKey, k -> new LinkedHashMap<>())
+                        .put(String.valueOf(ve.infoExtracted), payload);
+                    ve.preEncoded = true;
+                  }'''
+          old_api_cache_dedent = "\n".join(line[10:] if line.startswith("          ") else line for line in old_api_cache.splitlines())
+          if old_api_cache_dedent in api:
+              api = api.replace(
+                  old_api_cache_dedent,
+                  '''        if (payload != null && !payload.equals(ve.rawImageB64)) {
+          VibeStore.storeEncoded(ve, model, ve.infoExtracted, payload);
+        }'''
+              )
+          with open("src/Api.java", "w", encoding="utf-8") as f:
+              f.write(api)
+
+          # 5. HdDialog.java -> 增加预计算高清图快速同步接口
+          with open("src/HdDialog.java", "r", encoding="utf-8") as f:
+              hdd = f.read()
+          if "void preload(" not in hdd:
+              hdd = hdd.replace(
+                  "  int degree = 90;\n\n  HdDialog(",
+                  "  int degree = 90;\n\n  void preload(Bitmap pre, int deg) {\n    if (pre != null) {\n      localSoftHdBmp = pre;\n      activeAfterBmp = pre;\n      degree = deg;\n      if (degreeSlider != null) degreeSlider.setProgress(deg);\n      refreshTabVisuals();\n    }\n  }\n\n  HdDialog("
+              )
+          with open("src/HdDialog.java", "w", encoding="utf-8") as f:
+              f.write(hdd)
+
+          # 6. HdStudio.java -> 新增「工具箱 -> 高清图片」独立参数设置与实时对比页面
+          hd_studio = r'''package studio.mistblue.canvas;
+
+          import android.content.res.ColorStateList;
+          import android.graphics.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.Locale;
+
+          final class HdStudio {
+            static final String[] PRESETS = {"标准动漫", "强力精修", "网图去噪", "原尺寸锐化"};
+            static final String[] SCALES_TXT = {"1× 原尺寸", "1.5× 放大", "2× 超清"};
+            static final double[] SCALES_VAL = {1.0, 1.5, 2.0};
+
+            final Main m;
+            Photo hdPhoto;
+            Bitmap beforeBmp;
+            Bitmap afterBmp;
+
+            int preset = 0;
+            int scaleIdx = 2;
+            int degree = 90;
+            int denoise = 45;
+            int sharpen = 55;
+            int clarity = 15;
+            int outFormat = 0;
+            int outQuality = 96;
+            boolean dirtyParams = false;
+            int renderEpoch = 0;
+
+            InlineCompareView compareView;
+            TextView statusTxt, applyBtn, dimsNote;
+
+            HdStudio(Main activity) {
+              this.m = activity;
+            }
+
+            void setPhoto(Photo p) {
+              this.hdPhoto = p;
+              this.afterBmp = null;
+              this.dirtyParams = false;
+              this.renderEpoch++;
+              if (p != null) {
+                try {
+                  this.beforeBmp = Photo.decode(p.bytes, 2048);
+                } catch (Exception e) {
+                  this.beforeBmp = p.thumb;
+                }
+              } else {
+                this.beforeBmp = null;
+              }
+            }
+
+            void applyPresetValues(int idx) {
+              preset = idx;
+              if (idx == 0) {
+                scaleIdx = 2;
+                denoise = 45;
+                sharpen = 55;
+                clarity = 15;
+              } else if (idx == 1) {
+                scaleIdx = 2;
+                denoise = 28;
+                sharpen = 85;
+                clarity = 24;
+              } else if (idx == 2) {
+                scaleIdx = 2;
+                denoise = 86;
+                sharpen = 45;
+                clarity = 10;
+              } else {
+                scaleIdx = 0;
+                denoise = 38;
+                sharpen = 62;
+                clarity = 15;
+              }
+              dirtyParams = false;
+              afterBmp = null;
+            }
+
+            int[] targetDims() {
+              if (hdPhoto == null) return new int[] {0, 0};
+              double sc = SCALES_VAL[scaleIdx];
+              long maxPx = 4400000L;
+              if ((long) (hdPhoto.w * sc * hdPhoto.h * sc) > maxPx) {
+                sc = Math.max(1.0, Math.sqrt(maxPx / (double) ((long) hdPhoto.w * hdPhoto.h)));
+              }
+              int tw = Math.max(16, (int) Math.round(hdPhoto.w * sc));
+              int th = Math.max(16, (int) Math.round(hdPhoto.h * sc));
+              return new int[] {tw, th};
+            }
+
+            void renderPage(LinearLayout l) {
+              LinearLayout topCard = m.card(l);
+              LinearLayout bar = m.row(topCard, 0);
+              m.slot(bar, m.txt("高清图片工作台", 18, m.TEXT, true), 1, 0);
+
+              if (hdPhoto == null) {
+                LinearLayout hint = m.box(false);
+                m.pad(hint, 16, 26);
+                hint.setGravity(Gravity.CENTER);
+                hint.setBackground(m.bg(m.BOX, 14, m.BORDER));
+                hint.addView(new Main.Glyph(m, 0, m.GOLD), m.dp(50), m.dp(50));
+                TextView t = m.txt("选择需要高清化的图片", 16, m.TEXT, true);
+                t.setGravity(Gravity.CENTER);
+                m.add(hint, t, 16);
+                TextView desc = m.note(hint, "纯本地离线二次元净肤降噪 · 线稿收紧 · 放大锐化");
+                desc.setGravity(Gravity.CENTER);
+                m.add(topCard, hint, 16);
+                m.add(topCard, m.primary("打开手机相册选图", () -> m.pickFile(57)), 14);
+                if (m.photo != null) {
+                  m.add(
+                      topCard,
+                      m.action(
+                          "载入当前解析/格式页中的图片",
+                          () -> {
+                            setPhoto(m.photo);
+                            m.refreshPhoto();
+                          }),
+                      8);
+                }
+                m.note(topCard, "全程在手机本机运算，不联网、不消耗 Anlas 点数、不改变原图五官与构图。");
+                return;
+              }
+
+              bar.addView(m.action("换一张", () -> m.pickFile(57)));
+
+              compareView = new InlineCompareView();
+              compareView.setBackground(m.bg(m.BOX, 12, m.BORDER));
+              compareView.setClipToOutline(true);
+              LinearLayout.LayoutParams cvLp = new LinearLayout.LayoutParams(-1, m.dp(300));
+              cvLp.topMargin = m.dp(10);
+              topCard.addView(compareView, cvLp);
+
+              int[] td = targetDims();
+              dimsNote =
+                  m.note(
+                      topCard,
+                      "原图 "
+                          + hdPhoto.w
+                          + " × "
+                          + hdPhoto.h
+                          + "   →   输出 "
+                          + td[0]
+                          + " × "
+                          + td[1]
+                          + " px");
+              statusTxt = m.note(topCard, afterBmp != null ? "✓ 左右拖动画面中央分割线对比细节" : "正在本机计算高清预览…");
+              statusTxt.setTextColor(m.GOLD);
+
+              LinearLayout previewActions = m.row(topCard, 8);
+              m.slot(
+                  previewActions,
+                  m.action(
+                      "⤢ 全屏双指 6× 放大对比",
+                      () -> {
+                        HdDialog dlg = new HdDialog(m, hdPhoto);
+                        dlg.show();
+                        if (afterBmp != null) dlg.preload(afterBmp, degree);
+                      }),
+                  1,
+                  0);
+              m.slot(
+                  previewActions,
+                  m.action(
+                      "移除图片",
+                      () -> {
+                        setPhoto(null);
+                        m.refreshPhoto();
+                      }),
+                  1,
+                  8);
+
+              // 卡片 2：高清预设与放大倍率
+              LinearLayout presetCard = m.card(l);
+              m.title(presetCard, "高清预设方案");
+              LinearLayout pRow1 = m.row(presetCard, 9);
+              LinearLayout pRow2 = m.row(presetCard, 7);
+              for (int i = 0; i < 4; i++) {
+                final int idx = i;
+                boolean sel = preset == i && !dirtyParams;
+                TextView btn =
+                    m.button(
+                        (sel ? "✓ " : "") + PRESETS[i],
+                        sel ? m.LILAC : m.SOFT,
+                        sel ? m.BG : m.LILAC,
+                        () -> {
+                          applyPresetValues(idx);
+                          m.refreshPhoto();
+                        });
+                m.slot(i < 2 ? pRow1 : pRow2, btn, 1, i % 2 == 0 ? 0 : 7);
+              }
+
+              m.note(presetCard, "输出放大倍率");
+              LinearLayout scRow = m.row(presetCard, 6);
+              for (int i = 0; i < 3; i++) {
+                final int idx = i;
+                boolean sel = scaleIdx == i;
+                TextView btn =
+                    m.button(
+                        SCALES_TXT[i],
+                        sel ? m.GOLD : m.SOFT,
+                        sel ? m.BG : m.LILAC,
+                        () -> {
+                          if (scaleIdx != idx) {
+                            scaleIdx = idx;
+                            dirtyParams = true;
+                            afterBmp = null;
+                            m.refreshPhoto();
+                          }
+                        });
+                m.slot(scRow, btn, 1, i == 0 ? 0 : 6);
+              }
+
+              // 卡片 3：独立清晰度参数细调
+              LinearLayout paramCard = m.card(l);
+              m.title(paramCard, "清晰度细节参数设置");
+
+              SeekBar degBar = m.slider(paramCard, "整体修复混合程度 (%)", 100, degree, 0, 1);
+              degBar.setOnSeekBarChangeListener(
+                  new SeekBar.OnSeekBarChangeListener() {
+                    public void onProgressChanged(SeekBar s, int p, boolean u) {
+                      degree = p;
+                      TextView num = (TextView) ((LinearLayout) paramCard.getChildAt(1)).getChildAt(1);
+                      num.setText(p + "%");
+                      if (compareView != null) compareView.invalidate();
+                    }
+
+                    public void onStartTrackingTouch(SeekBar s) {}
+
+                    public void onStopTrackingTouch(SeekBar s) {}
+                  });
+
+              applyBtn =
+                  m.primary(
+                      "↻  应用下方参数重新渲染预览",
+                      () -> {
+                        dirtyParams = false;
+                        afterBmp = null;
+                        triggerCompute();
+                      });
+
+              SeekBar dnBar = m.slider(paramCard, "净肤降噪强度 (消除压缩杂点)", 100, denoise, 0, 1);
+              SeekBar shBar = m.slider(paramCard, "线稿与发丝锐度 (防白边收紧)", 100, sharpen, 0, 1);
+              SeekBar clBar = m.slider(paramCard, "通透对比增强 (改善灰雾感)", 100, clarity, 0, 1);
+
+              Runnable markDirty =
+                  () -> {
+                    dirtyParams = true;
+                    if (statusTxt != null) statusTxt.setText("参数已调整，点下方「应用参数重新渲染预览」生效");
+                  };
+
+              bindParamSlider(paramCard, dnBar, val -> { denoise = val; markDirty.run(); });
+              bindParamSlider(paramCard, shBar, val -> { sharpen = val; markDirty.run(); });
+              bindParamSlider(paramCard, clBar, val -> { clarity = val; markDirty.run(); });
+
+              m.add(paramCard, applyBtn, 12);
+
+              // 卡片 4：导出格式与保存
+              LinearLayout expCard = m.card(l);
+              m.title(expCard, "导出设置");
+              LinearLayout fmtRow = m.row(expCard, 10);
+              for (int i = 0; i < 3; i++) {
+                final int idx = i;
+                boolean sel = outFormat == i;
+                m.slot(
+                    fmtRow,
+                    m.button(
+                        Main.FORMATS[i],
+                        sel ? m.LILAC : m.SOFT,
+                        sel ? m.BG : m.LILAC,
+                        () -> {
+                          outFormat = idx;
+                          m.refreshPhoto();
+                        }),
+                    1,
+                    i == 0 ? 0 : 7);
+              }
+              if (outFormat != 0) {
+                SeekBar qBar = m.slider(expCard, "导出画质", 100, outQuality, 1, 1);
+                bindParamSlider(expCard, qBar, val -> outQuality = val);
+              } else {
+                m.note(expCard, "PNG 无损编码导出，完整保留高清锐化后的发丝与线条边缘。");
+              }
+              m.add(expCard, m.primary("✦   保存高清图片到相册", this::exportHd), 14);
+
+              if (afterBmp == null) triggerCompute();
+            }
+
+            interface IntConsumer {
+              void accept(int v);
+            }
+
+            void bindParamSlider(LinearLayout parent, SeekBar bar, IntConsumer fn) {
+              int idx = parent.indexOfChild(bar);
+              final TextView num =
+                  idx > 0 && parent.getChildAt(idx - 1) instanceof LinearLayout
+                      ? (TextView) ((LinearLayout) parent.getChildAt(idx - 1)).getChildAt(1)
+                      : null;
+              bar.setOnSeekBarChangeListener(
+                  new SeekBar.OnSeekBarChangeListener() {
+                    public void onProgressChanged(SeekBar s, int p, boolean u) {
+                      if (num != null) num.setText("" + p);
+                      if (u) fn.accept(p);
+                    }
+
+                    public void onStartTrackingTouch(SeekBar s) {}
+
+                    public void onStopTrackingTouch(SeekBar s) {}
+                  });
+            }
+
+            void triggerCompute() {
+              if (hdPhoto == null) return;
+              final Photo srcPhoto = hdPhoto;
+              final int[] td = targetDims();
+              final int dn = denoise, sh = sharpen, cl = clarity;
+              final int epoch = ++renderEpoch;
+              if (statusTxt != null) statusTxt.setText("正在本机计算高清画面 (" + td[0] + " × " + td[1] + ")…");
+              if (dimsNote != null) {
+                dimsNote.setText(
+                    "原图 " + srcPhoto.w + " × " + srcPhoto.h + "   →   输出 " + td[0] + " × " + td[1] + " px");
+              }
+
+              new Thread(
+                      () -> {
+                        try {
+                          Bitmap res = processCustomHd(srcPhoto.bytes, td[0], td[1], dn, sh, cl);
+                          m.runOnUiThread(
+                              () -> {
+                                if (m.isDestroyed() || epoch != renderEpoch || hdPhoto != srcPhoto) {
+                                  res.recycle();
+                                  return;
+                                }
+                                afterBmp = res;
+                                if (statusTxt != null) statusTxt.setText("✓ 高清预览已就绪 · 左右拖动画面分割线对比");
+                                if (compareView != null) compareView.invalidate();
+                              });
+                        } catch (Exception | OutOfMemoryError e) {
+                          m.runOnUiThread(
+                              () -> {
+                                if (!m.isDestroyed() && statusTxt != null) {
+                                  statusTxt.setText("内存不足，请尝试切换为 1.5× 或 1× 原尺寸倍率");
+                                }
+                              });
+                        }
+                      })
+                  .start();
+            }
+
+            void exportHd() {
+              if (hdPhoto == null) return;
+              final Photo srcPhoto = hdPhoto;
+              final Bitmap readyAfter = dirtyParams ? null : afterBmp;
+              final int[] td = targetDims();
+              final int dn = denoise, sh = sharpen, cl = clarity, deg = degree;
+              final String mime = Main.MIMES[outFormat];
+              final int qual = outQuality;
+
+              m.task(
+                  "正在导出高清图片  " + td[0] + " × " + td[1],
+                  () -> {
+                    Bitmap work = readyAfter != null ? readyAfter : processCustomHd(srcPhoto.bytes, td[0], td[1], dn, sh, cl);
+                    boolean tempCreated = (work != readyAfter);
+                    int outW = work.getWidth(), outH = work.getHeight();
+                    Bitmap finalOut = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                    try {
+                      Canvas c = new Canvas(finalOut);
+                      if ("image/jpeg".equals(mime)) c.drawColor(Color.WHITE);
+                      Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+                      if (deg < 100) {
+                        Bitmap fullBefore = Photo.decode(srcPhoto.bytes, Math.max(outW, outH));
+                        c.drawBitmap(fullBefore, null, new Rect(0, 0, outW, outH), p);
+                        fullBefore.recycle();
+                      }
+                      if (deg > 0) {
+                        p.setAlpha(Math.max(0, Math.min(255, Math.round(deg * 2.55f))));
+                        c.drawBitmap(work, null, new Rect(0, 0, outW, outH), p);
+                      }
+                      Photo.save(m, mime, null, finalOut, qual);
+                    } finally {
+                      finalOut.recycle();
+                      if (tempCreated) work.recycle();
+                    }
+                    return () -> m.toast("高清图片已保存到相册 Pictures/小狗画室");
+                  });
+            }
+
+            static Bitmap processCustomHd(byte[] rawBytes, int tw, int th, int denoiseStrength, int sharpStrength, int clarityStrength)
+                throws Exception {
+              Bitmap src = Photo.decode(rawBytes, Math.max(tw, th));
+              Bitmap out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+              new Canvas(out)
+                  .drawBitmap(src, null, new Rect(0, 0, tw, th), new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG));
+              if (src != out) src.recycle();
+
+              int[] px = new int[tw * th];
+              out.getPixels(px, 0, tw, 0, 0, tw, th);
+
+              // Pass 1: 可调强度二次元边缘保持净肤降噪
+              if (denoiseStrength > 0) {
+                int diffLimit = 10 + (denoiseStrength * 38) / 100;
+                int centerWeight = Math.max(16, 68 - (denoiseStrength * 44) / 100);
+                int[] rowPrev = new int[tw], rowCur = new int[tw], rowNext = new int[tw];
+                System.arraycopy(px, 0, rowPrev, 0, tw);
+                System.arraycopy(px, Math.min(th - 1, 1) * tw, rowCur, 0, tw);
+                for (int y = 1; y < th - 1; y++) {
+                  System.arraycopy(px, (y + 1) * tw, rowNext, 0, tw);
+                  int curOff = y * tw;
+                  for (int x = 1; x < tw - 1; x++) {
+                    int c = rowCur[x];
+                    int a0 = c & 0xFF000000;
+                    int r0 = (c >> 16) & 0xFF, g0 = (c >> 8) & 0xFF, b0 = c & 0xFF;
+                    int sumR = r0 * centerWeight, sumG = g0 * centerWeight, sumB = b0 * centerWeight, wSum = centerWeight;
+                    int[] nb = {
+                      rowPrev[x], rowNext[x], rowCur[x - 1], rowCur[x + 1],
+                      rowPrev[x - 1], rowPrev[x + 1], rowNext[x - 1], rowNext[x + 1]
+                    };
+                    for (int i = 0; i < 8; i++) {
+                      int p = nb[i];
+                      int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+                      int diff = Math.abs(r - r0) + Math.abs(g - g0) + Math.abs(b - b0);
+                      if (diff < diffLimit) {
+                        int w = (diffLimit - diff) >> (i >= 4 ? 1 : 0);
+                        sumR += r * w;
+                        sumG += g * w;
+                        sumB += b * w;
+                        wSum += w;
+                      }
+                    }
+                    px[curOff + x] = a0 | ((sumR / wSum) << 16) | ((sumG / wSum) << 8) | (sumB / wSum);
+                  }
+                  int[] tmp = rowPrev;
+                  rowPrev = rowCur;
+                  rowCur = rowNext;
+                  rowNext = tmp;
+                }
+              }
+
+              // Pass 2: 可调线稿与发丝多频收紧防白边锐化
+              if (sharpStrength > 0 && tw > 4 && th > 4) {
+                int kFine = (sharpStrength * 18) / 100;
+                int kMid = (sharpStrength * 10) / 100;
+                int darkPad = 3 + (sharpStrength * 10) / 100;
+                int lightPad = 2 + (sharpStrength * 6) / 100;
+
+                int[] r0Buf = new int[tw], r1Buf = new int[tw], r2Buf = new int[tw], r3Buf = new int[tw], r4Buf = new int[tw];
+                System.arraycopy(px, 0, r0Buf, 0, tw);
+                System.arraycopy(px, 1 * tw, r1Buf, 0, tw);
+                System.arraycopy(px, 2 * tw, r2Buf, 0, tw);
+                System.arraycopy(px, 3 * tw, r3Buf, 0, tw);
+
+                for (int y = 2; y < th - 2; y++) {
+                  System.arraycopy(px, (y + 2) * tw, r4Buf, 0, tw);
+                  int outOff = y * tw;
+                  for (int x = 2; x < tw - 2; x++) {
+                    int c = r2Buf[x];
+                    int alpha = c & 0xFF000000;
+                    int cr = (c >> 16) & 0xFF, cg = (c >> 8) & 0xFF, cb = c & 0xFF;
+
+                    int tl = r1Buf[x - 1], tc = r1Buf[x], tr = r1Buf[x + 1];
+                    int ml = r2Buf[x - 1], mr = r2Buf[x + 1];
+                    int bl = r3Buf[x - 1], bc = r3Buf[x], br = r3Buf[x + 1];
+
+                    int tlr = (tl >> 16) & 0xFF, tcr = (tc >> 16) & 0xFF, trr = (tr >> 16) & 0xFF;
+                    int mlr = (ml >> 16) & 0xFF, mrr = (mr >> 16) & 0xFF;
+                    int blr = (bl >> 16) & 0xFF, bcr = (bc >> 16) & 0xFF, brr = (br >> 16) & 0xFF;
+                    int tlg = (tl >> 8) & 0xFF, tcg = (tc >> 8) & 0xFF, trg = (tr >> 8) & 0xFF;
+                    int mlg = (ml >> 8) & 0xFF, mrg = (mr >> 8) & 0xFF;
+                    int blg = (bl >> 8) & 0xFF, bcg = (bc >> 8) & 0xFF, brg = (br >> 8) & 0xFF;
+                    int tlb = tl & 0xFF, tcb = tc & 0xFF, trb = tr & 0xFF;
+                    int mlb = ml & 0xFF, mrb = mr & 0xFF;
+                    int blb = bl & 0xFF, bcb = bc & 0xFF, brb = br & 0xFF;
+
+                    int blurR = (tlr + trr + blr + brr + ((tcr + mlr + mrr + bcr) << 1) + (cr << 2)) >> 4;
+                    int blurG = (tlg + trg + blg + brg + ((tcg + mlg + mrg + bcg) << 1) + (cg << 2)) >> 4;
+                    int blurB = (tlb + trb + blb + brb + ((tcb + mlb + mrb + bcb) << 1) + (cb << 2)) >> 4;
+
+                    int fU = r0Buf[x], fD = r4Buf[x], fL = r2Buf[x - 2], fR = r2Buf[x + 2];
+                    int midR = (((fU >> 16) & 0xFF) + ((fD >> 16) & 0xFF) + ((fL >> 16) & 0xFF) + ((fR >> 16) & 0xFF) + (blurR << 2)) >> 3;
+                    int midG = (((fU >> 8) & 0xFF) + ((fD >> 8) & 0xFF) + ((fL >> 8) & 0xFF) + ((fR >> 8) & 0xFF) + (blurG << 2)) >> 3;
+                    int midB = ((fU & 0xFF) + (fD & 0xFF) + (fL & 0xFF) + (fR & 0xFF) + (blurB << 2)) >> 3;
+
+                    int minR = Math.min(cr, Math.min(Math.min(Math.min(tlr, tcr), Math.min(trr, mlr)), Math.min(Math.min(mrr, blr), Math.min(bcr, brr))));
+                    int maxR = Math.max(cr, Math.max(Math.max(Math.max(tlr, tcr), Math.min(255, Math.max(trr, mlr))), Math.max(Math.max(mrr, blr), Math.max(bcr, brr))));
+                    int minG = Math.min(cg, Math.min(Math.min(Math.min(tlg, tcg), Math.min(trg, mlg)), Math.min(Math.min(mrg, blg), Math.min(bcg, brg))));
+                    int maxG = Math.max(cg, Math.max(Math.max(Math.max(tlg, tcg), Math.max(trg, mlg)), Math.max(Math.max(mrg, blg), Math.max(bcg, brg))));
+                    int minB = Math.min(cb, Math.min(Math.min(Math.min(tlb, tcb), Math.min(trb, mlb)), Math.min(Math.min(mrb, blb), Math.min(bcb, brb))));
+                    int maxB = Math.max(cb, Math.max(Math.max(Math.max(tlb, tcb), Math.max(trb, mlb)), Math.max(Math.max(mrb, blb), Math.max(bcb, brb))));
+
+                    int nr = cr + (((cr - blurR) * kFine + (cr - midR) * kMid) >> 3);
+                    int ng = cg + (((cg - blurG) * kFine + (cg - midG) * kMid) >> 3);
+                    int nb = cb + (((cb - blurB) * kFine + (cb - midB) * kMid) >> 3);
+
+                    nr = clamp(Math.max(minR - darkPad, Math.min(maxR + lightPad, nr)));
+                    ng = clamp(Math.max(minG - darkPad, Math.min(maxG + lightPad, ng)));
+                    nb = clamp(Math.max(minB - darkPad, Math.min(maxB + lightPad, nb)));
+
+                    px[outOff + x] = alpha | (nr << 16) | (ng << 8) | nb;
+                  }
+                  int[] rot = r0Buf;
+                  r0Buf = r1Buf;
+                  r1Buf = r2Buf;
+                  r2Buf = r3Buf;
+                  r3Buf = r4Buf;
+                  r4Buf = rot;
+                }
+              }
+
+              // Pass 3: 通透对比增强 LUT
+              if (clarityStrength > 0) {
+                int[] lut = new int[256];
+                double amt = (clarityStrength / 100.0) * 0.28;
+                for (int i = 0; i < 256; i++) {
+                  double norm = i / 255.0;
+                  double curved = norm - amt * Math.sin(2.0 * Math.PI * norm) / (2.0 * Math.PI);
+                  lut[i] = clamp((int) Math.round(curved * 255.0));
+                }
+                for (int i = 0; i < px.length; i++) {
+                  int c = px[i];
+                  px[i] = (c & 0xFF000000) | (lut[(c >> 16) & 0xFF] << 16) | (lut[(c >> 8) & 0xFF] << 8) | lut[c & 0xFF];
+                }
+              }
+
+              out.setPixels(px, 0, tw, 0, 0, tw, th);
+              return out;
+            }
+
+            static int clamp(int v) {
+              return v < 0 ? 0 : (v > 255 ? 255 : v);
+            }
+
+            class InlineCompareView extends View {
+              final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+              final Paint blendPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+              final Paint uiPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              final Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              final RectF rect = new RectF();
+              float splitRatio = 0.5f;
+              boolean dragging = false;
+
+              InlineCompareView() {
+                super(m);
+                txtPaint.setColor(Color.WHITE);
+                txtPaint.setTextSize(m.dp(11));
+                txtPaint.setTypeface(Typeface.DEFAULT_BOLD);
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                int vw = getWidth(), vh = getHeight();
+                if (vw <= 0 || vh <= 0 || beforeBmp == null) return;
+                float sc = Math.min((float) vw / beforeBmp.getWidth(), (float) vh / beforeBmp.getHeight());
+                float dw = beforeBmp.getWidth() * sc, dh = beforeBmp.getHeight() * sc;
+                rect.set((vw - dw) / 2f, (vh - dh) / 2f, (vw + dw) / 2f, (vh + dh) / 2f);
+
+                if (afterBmp == null) {
+                  canvas.drawBitmap(beforeBmp, null, rect, bmpPaint);
+                  return;
+                }
+
+                float splitX = vw * splitRatio;
+                canvas.save();
+                canvas.clipRect(0, 0, splitX, vh);
+                canvas.drawBitmap(beforeBmp, null, rect, bmpPaint);
+                canvas.restore();
+
+                canvas.save();
+                canvas.clipRect(splitX, 0, vw, vh);
+                if (degree < 100) canvas.drawBitmap(beforeBmp, null, rect, bmpPaint);
+                if (degree > 0) {
+                  blendPaint.setAlpha(Math.max(0, Math.min(255, Math.round(degree * 2.55f))));
+                  canvas.drawBitmap(afterBmp, null, rect, blendPaint);
+                }
+                canvas.restore();
+
+                badge(canvas, "修复前", m.dp(10), m.dp(10), false);
+                badge(canvas, "修复后 " + degree + "%", vw - m.dp(10), m.dp(10), true);
+
+                uiPaint.setStyle(Paint.Style.STROKE);
+                uiPaint.setStrokeWidth(m.dp(1) * 1.5f);
+                uiPaint.setColor(0xEEFFFFFF);
+                canvas.drawLine(splitX, 0, splitX, vh, uiPaint);
+
+                float hy = vh * 0.5f, r = m.dp(17);
+                uiPaint.setStyle(Paint.Style.FILL);
+                uiPaint.setColor(0x77000000);
+                canvas.drawCircle(splitX, hy, r, uiPaint);
+                uiPaint.setStyle(Paint.Style.STROKE);
+                uiPaint.setColor(0xEEFFFFFF);
+                canvas.drawCircle(splitX, hy, r, uiPaint);
+
+                uiPaint.setStyle(Paint.Style.FILL);
+                float aw = m.dp(4), ah = m.dp(4), gap = m.dp(4);
+                Path arrows = new Path();
+                arrows.moveTo(splitX - gap - aw, hy);
+                arrows.lineTo(splitX - gap, hy - ah);
+                arrows.lineTo(splitX - gap, hy + ah);
+                arrows.close();
+                arrows.moveTo(splitX + gap + aw, hy);
+                arrows.lineTo(splitX + gap, hy - ah);
+                arrows.lineTo(splitX + gap, hy + ah);
+                arrows.close();
+                canvas.drawPath(arrows, uiPaint);
+              }
+
+              void badge(Canvas canvas, String s, float edgeX, float topY, boolean right) {
+                float tw = txtPaint.measureText(s), padX = m.dp(8), boxW = tw + padX * 2, boxH = m.dp(22);
+                float left = right ? edgeX - boxW : edgeX;
+                RectF rf = new RectF(left, topY, left + boxW, topY + boxH);
+                uiPaint.setStyle(Paint.Style.FILL);
+                uiPaint.setColor(0x66000000);
+                canvas.drawRoundRect(rf, m.dp(11), m.dp(11), uiPaint);
+                Paint.FontMetrics fm = txtPaint.getFontMetrics();
+                canvas.drawText(s, left + padX, rf.centerY() - (fm.ascent + fm.descent) / 2f, txtPaint);
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent e) {
+                if (afterBmp == null) return false;
+                int act = e.getActionMasked();
+                float x = e.getX();
+                if (act == MotionEvent.ACTION_DOWN) {
+                  dragging = true;
+                  ViewParent vp = getParent();
+                  if (vp != null) vp.requestDisallowInterceptTouchEvent(true);
+                  splitRatio = Math.max(0.04f, Math.min(0.96f, x / Math.max(1f, getWidth())));
+                  invalidate();
+                  return true;
+                } else if (act == MotionEvent.ACTION_MOVE && dragging) {
+                  ViewParent vp = getParent();
+                  if (vp != null) vp.requestDisallowInterceptTouchEvent(true);
+                  splitRatio = Math.max(0.04f, Math.min(0.96f, x / Math.max(1f, getWidth())));
+                  invalidate();
+                  return true;
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                  dragging = false;
+                }
+                return true;
+              }
+            }
+          }
+          '''
+          hd_studio = "\n".join(line[10:] if line.startswith("          ") else line for line in hd_studio.splitlines())
+          with open("src/HdStudio.java", "w", encoding="utf-8") as f:
+              f.write(hd_studio.lstrip() + "\n")
+
+          # 7. StudioPlus.java -> 升级官网原生 Vibe 面板（Replace/Append、归一化强度、多档位提取度切换、纯编码/组合包导出）
+          studio_plus = r'''package studio.mistblue.canvas;
+
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.res.ColorStateList;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.util.Base64;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.util.*;
+          import org.json.*;
+
+          final class StudioPlus {
+            static final String[] UC_NAMES = {
+              "重度预设 (Heavy)", "轻度预设 (Light)", "人像优化 (Human Focus)", "无官方预设 (None)"
+            };
+            static final String[] REF_MODES = {
+              "角色+画风精准参考 (Precise · V4.5+)",
+              "仅角色一致性参考 (Character · V4.5+)",
+              "仅画风精准参考 (Style · V4.5+)",
+              "Vibe 氛围迁移 (支持图片 / PNG内嵌 / .naiv4vibe)"
+            };
+            static final String[] REF_TYPES = {"character&style", "character", "style", "vibe"};
+            static final String[] STRIP_MODES = {
+              "保留原图全部信息（默认）",
+              "自动抹除原图自带 Vibe（保留提示词）",
+              "完全抹除全部 Vibe 与提示词（输出纯净无痕图）"
+            };
+            static final int[] BATCH_COUNTS = {1, 2, 4, 8, 10, 20};
+            static final int REQ_VIBE_FILE = 56;
+
+            final Main m;
+            TextView anlasBtn, ucBtn, refModeBtn, batchCountBtn, maskNote, pickerModeBtn, stripModeBtn;
+            CheckBox qualityBox, coordsBox, varietyBox, smBox, smDynBox, autoSaveBox, ignoreImportVibeBox, normalizeVibeBox;
+            LinearLayout vibePanel, smContainer;
+            SeekBar vibeInfo, vibeStrength;
+            Photo directorPhoto;
+            final ArrayList<VibeStore.VibeEntry> vibeList = new ArrayList<>();
+            boolean normalizeVibes = true;
+            String maskBase64;
+            int ucPreset = 0, refMode = 3, batchCount = 1;
+
+            StudioPlus(Main activity) {
+              this.m = activity;
+            }
+
+            int getStripMode() {
+              return m.prefs.getInt("stripMode", 0);
+            }
+
+            CheckBox check(String label, boolean def) {
+              CheckBox cb = new CheckBox(m);
+              cb.setText(label);
+              cb.setTextSize(14);
+              cb.setTextColor(m.TEXT);
+              cb.setButtonTintList(ColorStateList.valueOf(m.LILAC));
+              cb.setChecked(def);
+              return cb;
+            }
+
+            void initHeader(LinearLayout header) {
+              anlasBtn = m.action("点数 ⟳", () -> refreshAnlas(true));
+              anlasBtn.setTextSize(12);
+              anlasBtn.setMinHeight(m.dp(36));
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+              lp.rightMargin = m.dp(6);
+              header.addView(anlasBtn, lp);
+            }
+
+            void refreshAnlas(boolean notifyError) {
+              if (m.mode != 0) return;
+              new Thread(
+                      () -> {
+                        try {
+                          String id = "0|" + Api.OFFICIAL;
+                          String token =
+                              id.equals(m.bound[0])
+                                  ? m.memory[0]
+                                  : Vault.unlock(id, m.prefs.getString("secret0", ""));
+                          if (token.isEmpty()) {
+                            if (notifyError) m.runOnUiThread(() -> m.toast("请先在设置页填入并保存官方令牌"));
+                            return;
+                          }
+                          String res = Api.fetchAnlas(token);
+                          m.runOnUiThread(
+                              () -> {
+                                if (!m.isDestroyed() && anlasBtn != null) anlasBtn.setText("✦ " + res);
+                              });
+                        } catch (Exception e) {
+                          if (notifyError) m.runOnUiThread(() -> m.toast("查询点数失败，请检查网络或令牌"));
+                        }
+                      })
+                  .start();
+            }
+
+            void attachPromptTools(LinearLayout prompts) {
+              LinearLayout bar = m.row(prompts, 8);
+              m.slot(bar, m.action("{ +权重 }", () -> wrapSelection("{", "}")), 1, 0);
+              m.slot(bar, m.action("[ -权重 ]", () -> wrapSelection("[", "]")), 1, 5);
+              m.slot(bar, m.action("1.2::", () -> wrapSelection("1.2::", "::")), 1, 5);
+              m.slot(bar, m.action("存模板", this::savePresetDialog), 1, 5);
+              m.slot(bar, m.action("模板库", this::openPresetDialog), 1, 5);
+            }
+
+            void wrapSelection(String left, String right) {
+              int start = Math.max(0, m.pos.getSelectionStart());
+              int end = Math.max(0, m.pos.getSelectionEnd());
+              if (start > end) {
+                int t = start;
+                start = end;
+                end = t;
+              }
+              String text = m.pos.getText().toString();
+              String selected = text.substring(start, end);
+              String replaced = left + selected + right;
+              m.pos.getText().replace(start, end, replaced);
+              m.pos.setSelection(selected.isEmpty() ? start + left.length() : start + replaced.length());
+            }
+
+            void savePresetDialog() {
+              if (m.val(m.pos).isEmpty() && m.val(m.neg).isEmpty()) {
+                m.toast("请先填写提示词再保存模板");
+                return;
+              }
+              LinearLayout pane = m.box(false);
+              m.pad(pane, 18, 12);
+              EditText nameIn = m.input("例如：常用画风串 / 角色固定人设", 1, false);
+              m.add(pane, nameIn, 4);
+              new AlertDialog.Builder(m)
+                  .setTitle("保存提示词模板")
+                  .setView(pane)
+                  .setNegativeButton("取消", null)
+                  .setPositiveButton(
+                      "保存",
+                      (d, w) -> {
+                        String title = m.val(nameIn);
+                        if (title.isEmpty()) title = "模板 " + (Presets.load(m.prefs).size() + 1);
+                        ArrayList<Presets.Entry> list = Presets.load(m.prefs);
+                        list.add(0, new Presets.Entry(title, m.val(m.pos), m.val(m.neg)));
+                        Presets.save(m.prefs, list);
+                        m.toast("已保存模板：" + title);
+                      })
+                  .show();
+            }
+
+            void openPresetDialog() {
+              ArrayList<Presets.Entry> list = Presets.load(m.prefs);
+              if (list.isEmpty()) {
+                m.toast("暂无已保存模板，可点「存模板」添加");
+                return;
+              }
+              String[] names = new String[list.size()];
+              for (int i = 0; i < list.size(); i++) names[i] = list.get(i).name;
+              new AlertDialog.Builder(m)
+                  .setTitle("选择提示词模板")
+                  .setItems(
+                      names,
+                      (d, idx) -> {
+                        Presets.Entry e = list.get(idx);
+                        new AlertDialog.Builder(m)
+                            .setTitle(e.name)
+                            .setMessage(e.prompt)
+                            .setPositiveButton(
+                                "追加到当前",
+                                (d2, w2) -> {
+                                  if (!e.prompt.isEmpty()) {
+                                    if (m.val(m.pos).isEmpty()) m.pos.setText(e.prompt);
+                                    else m.pos.append(", " + e.prompt);
+                                  }
+                                  if (!e.negative.isEmpty()) {
+                                    if (m.val(m.neg).isEmpty()) m.neg.setText(e.negative);
+                                    else m.neg.append(", " + e.negative);
+                                  }
+                                })
+                            .setNeutralButton(
+                                "覆盖当前",
+                                (d2, w2) -> {
+                                  m.pos.setText(e.prompt);
+                                  if (!e.negative.isEmpty()) m.neg.setText(e.negative);
+                                })
+                            .setNegativeButton(
+                                "删除模板",
+                                (d2, w2) -> {
+                                  list.remove(idx);
+                                  Presets.save(m.prefs, list);
+                                  m.toast("已删除");
+                                })
+                            .show();
+                      })
+                  .show();
+            }
+
+            void attachQualityToggle(LinearLayout prompts) {
+              qualityBox = check("自动附加官网质量词 (Add Quality Tags)", true);
+              m.add(prompts, qualityBox, 8);
+            }
+
+            void attachUcPreset(LinearLayout uc) {
+              ucBtn =
+                  m.action(
+                      "负面词预设：" + UC_NAMES[ucPreset] + "  ▾",
+                      () ->
+                          m.choose(
+                              "官网负面词预设 (UC Preset)",
+                              UC_NAMES,
+                              ucPreset,
+                              i -> {
+                                ucPreset = i;
+                                ucBtn.setText("负面词预设：" + UC_NAMES[ucPreset] + "  ▾");
+                              }));
+              m.add(uc, ucBtn, 8);
+            }
+
+            void attachCharHeader(LinearLayout charPanel) {
+              LinearLayout c = m.card(charPanel);
+              coordsBox = check("启用手动 5×5 网格站位 (关闭则由 AI 自动定位)", false);
+              coordsBox.setOnCheckedChangeListener((v, b) -> refreshCharLabels());
+              m.add(c, coordsBox, 0);
+            }
+
+            void addCharCard(String p, String n, String cell) {
+              if (m.chars.getChildCount() >= 32) {
+                m.toast("已达到角色栏上限");
+                return;
+              }
+              String initCell = (cell == null || cell.length() != 2) ? "C3" : cell.toUpperCase(Locale.ROOT);
+              LinearLayout c = m.card(m.chars);
+              LinearLayout r = m.row(c, 0);
+              EditText a = m.input("角色外貌、服饰、动作", 2, false);
+              EditText b = m.input("角色反向提示词", 1, false);
+              a.setText(p);
+              b.setText(n);
+              a.setTag(initCell);
+
+              TextView posBtn = m.action("", () -> {});
+              Runnable updateLabel =
+                  () -> {
+                    String cur = (String) a.getTag();
+                    boolean manual = coordsBox != null && coordsBox.isChecked();
+                    posBtn.setText(manual ? ("站位 " + cur + " ▾") : "自动定位 (点此设坐标)");
+                  };
+              posBtn.setOnClickListener(
+                  v ->
+                      pickGridCell(
+                          (String) a.getTag(),
+                          chosen -> {
+                            a.setTag(chosen);
+                            if (coordsBox != null && !coordsBox.isChecked()) coordsBox.setChecked(true);
+                            updateLabel.run();
+                          }));
+              updateLabel.run();
+
+              m.slot(r, posBtn, 1, 0);
+              LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(-2, -2);
+              rmLp.leftMargin = m.dp(8);
+              r.addView(m.action("移除", () -> m.chars.removeView(c)), rmLp);
+              m.add(c, a, 7);
+              m.add(c, b, 7);
+              c.setTag(new EditText[] {a, b});
+            }
+
+            void refreshCharLabels() {
+              if (m.chars == null) return;
+              for (int i = 0; i < m.chars.getChildCount(); i++) {
+                LinearLayout card = (LinearLayout) m.chars.getChildAt(i);
+                EditText[] arr = (EditText[]) card.getTag();
+                LinearLayout topRow = (LinearLayout) card.getChildAt(0);
+                TextView posBtn = (TextView) topRow.getChildAt(0);
+                String cur = arr[0].getTag() instanceof String ? (String) arr[0].getTag() : "C3";
+                posBtn.setText(
+                    coordsBox != null && coordsBox.isChecked() ? ("站位 " + cur + " ▾") : "自动定位 (点此设坐标)");
+              }
+            }
+
+            interface CellPick {
+              void onCell(String cell);
+            }
+
+            void pickGridCell(String current, CellPick cb) {
+              LinearLayout grid = m.box(false);
+              m.pad(grid, 14, 14);
+              grid.setBackgroundColor(m.BG);
+              m.note(grid, "A~E 为从左到右，1~5 为从上到下（C3 为画面正中心）");
+              AlertDialog dlg =
+                  new AlertDialog.Builder(m)
+                      .setTitle("选择角色 5×5 画面站位")
+                      .setView(grid)
+                      .setNegativeButton("取消", null)
+                      .create();
+              String cols = "ABCDE";
+              for (int r = 1; r <= 5; r++) {
+                LinearLayout row = m.row(grid, 6);
+                for (int c = 0; c < 5; c++) {
+                  final String code = "" + cols.charAt(c) + r;
+                  boolean sel = code.equalsIgnoreCase(current);
+                  TextView btn =
+                      m.button(
+                          code,
+                          sel ? m.GOLD : m.SOFT,
+                          sel ? m.BG : m.LILAC,
+                          () -> {
+                            dlg.dismiss();
+                            cb.onCell(code);
+                          });
+                  m.slot(row, btn, 1, c == 0 ? 0 : 5);
+                }
+              }
+              dlg.show();
+            }
+
+            void attachVibePanel(LinearLayout parent) {
+              vibePanel = m.box(false);
+              m.add(parent, vibePanel, 0);
+              renderVibePanel();
+            }
+
+            void openVibeFilePicker() {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              i.addCategory(Intent.CATEGORY_OPENABLE);
+              i.setType("*/*");
+              i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+              try {
+                m.startActivityForResult(i, REQ_VIBE_FILE);
+              } catch (Exception e) {
+                m.toast("系统未找到文件选择器");
+              }
+            }
+
+            void handleVibeFileUri(Uri uri) {
+              LinkedHashSet<Uri> single = new LinkedHashSet<>();
+              single.add(uri);
+              handleVibeUris(single);
+            }
+
+            void handleVibeUris(LinkedHashSet<Uri> uris) {
+              if (uris == null || uris.isEmpty()) return;
+              m.task(
+                  "正在按 NovelAI 原生规则读取文件…",
+                  () -> {
+                    ArrayList<VibeStore.VibeEntry> docVibes = new ArrayList<>();
+                    Photo singlePhotoWithEmbedded = null;
+                    ArrayList<VibeStore.VibeEntry> singleEmbedded = null;
+                    Boolean normFlag = null;
+
+                    int idx = 1;
+                    for (Uri u : uris) {
+                      try (InputStream in = m.getContentResolver().openInputStream(u)) {
+                        if (in == null) continue;
+                        byte[] data = Api.read(in, 32 * Api.MB);
+                        VibeStore.ImportInspect res = VibeStore.inspectBytes(data, "导入Vibe" + (uris.size() > 1 ? idx : ""));
+                        if (res.normalizeFlag != null) normFlag = res.normalizeFlag;
+                        if (res.photo != null) {
+                          if (uris.size() == 1 && !res.vibes.isEmpty()) {
+                            singlePhotoWithEmbedded = res.photo;
+                            singleEmbedded = res.vibes;
+                          } else if (!res.vibes.isEmpty()) {
+                            docVibes.addAll(res.vibes);
+                          } else {
+                            docVibes.add(createPlainPhotoEntry(res.photo, docVibes.size() + vibeList.size() + 1));
+                          }
+                        } else {
+                          docVibes.addAll(res.vibes);
+                        }
+                      }
+                      idx++;
+                    }
+                    final Photo fPhoto = singlePhotoWithEmbedded;
+                    final ArrayList<VibeStore.VibeEntry> fEmb = singleEmbedded;
+                    final Boolean fNorm = normFlag;
+                    return () -> {
+                      if (fNorm != null) normalizeVibes = fNorm.booleanValue();
+                      if (fPhoto != null && fEmb != null) {
+                        promptEmbeddedVibeChoice(fPhoto, fEmb, fNorm);
+                      } else if (!docVibes.isEmpty()) {
+                        promptOrApplyVibes(docVibes);
+                      } else {
+                        m.toast("未在所选文件中读取到可用的图片或 Vibe 数据");
+                      }
+                    };
+                  });
+            }
+
+            void promptOrApplyVibes(List<VibeStore.VibeEntry> incoming) {
+              if (vibeList.isEmpty()) {
+                applyImportedVibes(incoming, true);
+              } else {
+                new AlertDialog.Builder(m)
+                    .setTitle("导入 " + incoming.size() + " 个官网 Vibe")
+                    .setMessage("当前列表中已有 " + vibeList.size() + " 个 Vibe，请选择导入方式（对齐官网 Append / Replace）：")
+                    .setPositiveButton("追加 (Append)", (d, w) -> applyImportedVibes(incoming, false))
+                    .setNeutralButton("覆盖当前 (Replace)", (d, w) -> applyImportedVibes(incoming, true))
+                    .setNegativeButton("取消", null)
+                    .show();
+              }
+            }
+
+            void applyImportedVibes(List<VibeStore.VibeEntry> incoming, boolean replace) {
+              refMode = 3;
+              directorPhoto = null;
+              if (replace) vibeList.clear();
+              int added = 0;
+              for (VibeStore.VibeEntry ve : incoming) {
+                if (vibeList.size() >= 16) break;
+                vibeList.add(ve);
+                added++;
+              }
+              renderVibePanel();
+              m.go(0);
+              m.toast((replace ? "已载入 " : "已追加 ") + added + " 个 Vibe");
+            }
+
+            void promptEmbeddedVibeChoice(Photo ph, ArrayList<VibeStore.VibeEntry> embedded, Boolean normFlag) {
+              String modelInfo = embedded.get(0).availableModelsLabel();
+              if (vibeList.isEmpty()) {
+                new AlertDialog.Builder(m)
+                    .setTitle("检测到官网 PNG 内嵌 Vibe (" + embedded.size() + " 个)")
+                    .setMessage("识别到原图附带的官网预编码 Vibe（适用模型：" + modelInfo + "，免 2 Anlas 编码费）。请选择导入方式：")
+                    .setPositiveButton(
+                        "导入内嵌 Vibe (免编码费)",
+                        (d, w) -> {
+                          if (normFlag != null) normalizeVibes = normFlag.booleanValue();
+                          applyImportedVibes(embedded, true);
+                        })
+                    .setNeutralButton("将此图本身作为新参考图", (d, w) -> addPlainPhotoRef(ph))
+                    .setNegativeButton("取消", null)
+                    .show();
+              } else {
+                new AlertDialog.Builder(m)
+                    .setTitle("检测到官网 PNG 内嵌 Vibe (" + embedded.size() + " 个)")
+                    .setMessage("当前已有 " + vibeList.size() + " 个 Vibe（原图 Vibe 适用模型：" + modelInfo + "）。请选择：")
+                    .setPositiveButton(
+                        "追加内嵌 Vibe (Append)",
+                        (d, w) -> {
+                          if (normFlag != null) normalizeVibes = normFlag.booleanValue();
+                          applyImportedVibes(embedded, false);
+                        })
+                    .setNeutralButton(
+                        "覆盖当前 Vibe (Replace)",
+                        (d, w) -> {
+                          if (normFlag != null) normalizeVibes = normFlag.booleanValue();
+                          applyImportedVibes(embedded, true);
+                        })
+                    .setNegativeButton("作为新参考图添加", (d, w) -> addPlainPhotoRef(ph))
+                    .show();
+              }
+            }
+
+            void importEmbeddedFromParse(Photo ph) {
+              if (m.mode == 2) {
+                m.toast("OpenAI 模式不支持 Vibe");
+                return;
+              }
+              ArrayList<VibeStore.VibeEntry> embedded = VibeStore.extractFromPhoto(ph, "解析图");
+              if (embedded.isEmpty()) return;
+              Boolean norm = VibeStore.extractNormalizeFlag(ph);
+              if (norm != null) normalizeVibes = norm.booleanValue();
+              promptOrApplyVibes(embedded);
+            }
+
+            void onImagePickedForRef(Photo ph) {
+              ArrayList<VibeStore.VibeEntry> embedded = VibeStore.extractFromPhoto(ph, "PNG原图");
+              Boolean norm = VibeStore.extractNormalizeFlag(ph);
+              if (!embedded.isEmpty() && refMode == 3) {
+                promptEmbeddedVibeChoice(ph, embedded, norm);
+              } else {
+                addPlainPhotoRef(ph);
+              }
+            }
+
+            VibeStore.VibeEntry createPlainPhotoEntry(Photo ph, int index) throws Exception {
+              VibeStore.VibeEntry ve = new VibeStore.VibeEntry();
+              ve.label = "参考图片 #" + index;
+              ve.thumb = ph.thumb;
+              ve.rawImageB64 = encodePngBase64(ph);
+              ve.imageHash = VibeStore.sha256Short(ve.rawImageB64);
+              ve.infoExtracted = 1.0;
+              ve.strength = 0.6;
+              VibeStore.hydrateFromDiskCache(ve);
+              return ve;
+            }
+
+            void addPlainPhotoRef(Photo ph) {
+              if (refMode < 3) {
+                directorPhoto = ph;
+                vibeList.clear();
+                renderVibePanel();
+              } else {
+                if (vibeList.size() >= 16) {
+                  m.toast("最多同时叠加 16 个 Vibe");
+                  return;
+                }
+                try {
+                  vibeList.add(createPlainPhotoEntry(ph, vibeList.size() + 1));
+                  renderVibePanel();
+                } catch (Exception e) {
+                  m.toast("参考图处理失败");
+                }
+              }
+            }
+
+            void setVibe(Photo p) {
+              if (p == null) {
+                directorPhoto = null;
+                vibeList.clear();
+                renderVibePanel();
+              } else {
+                onImagePickedForRef(p);
+              }
+            }
+
+            void openBundleExportDialog() {
+              String[] opts = {
+                "导出组合包 · 完整模式 (.naiv4vibebundle · 含原图与缩略图)",
+                "导出组合包 · 纯编码模式 (Export as Encodings · 免泄露原图)"
+              };
+              m.choose(
+                  "打包导出当前全部 Vibe",
+                  opts,
+                  0,
+                  idx -> {
+                    try {
+                      VibeStore.exportVibeBundle(m, vibeList, Main.MODELS[m.model], idx == 1);
+                      m.toast("已导出组合包到 下载/小狗画室 目录");
+                    } catch (Exception ex) {
+                      m.toast(ex.getMessage());
+                    }
+                  });
+            }
+
+            void renderVibePanel() {
+              if (vibePanel == null) return;
+              vibePanel.removeAllViews();
+              String curModel = Main.MODELS[m.model];
+
+              boolean hasAny = directorPhoto != null || !vibeList.isEmpty();
+              if (!hasAny) {
+                LinearLayout c = m.card(vibePanel);
+                m.title(c, "Vibe 氛围迁移 / 角色精准参考");
+                refModeBtn =
+                    m.action(
+                        REF_MODES[refMode] + "  ▾",
+                        () ->
+                            m.choose(
+                                "选择参考模式",
+                                REF_MODES,
+                                refMode,
+                                idx -> {
+                                  refMode = idx;
+                                  renderVibePanel();
+                                }));
+                m.add(c, refModeBtn, 8);
+                LinearLayout r = m.row(c, 8);
+                m.slot(
+                    r,
+                    m.action(refMode < 3 ? "＋ 从相册选精准参考图" : "＋ 选图片 / 含Vibe原图", () -> m.pickFile(55)),
+                    1,
+                    0);
+                if (refMode == 3) {
+                  m.slot(r, m.action("📂 导入文件 (.naiv4vibe/PNG)", this::openVibeFilePicker), 1, 6);
+                }
+                m.note(
+                    c,
+                    refMode < 3
+                        ? "精准参考适用 V4.5 / V5 模型，可锁定角色外貌或画风。"
+                        : "已对齐 NovelAI 官网原生读取：支持直接选含内嵌 Vibe 的官网 PNG 原图、.naiv4vibe 单文件、.naiv4vibebundle 组合包或普通参考图。");
+                return;
+              }
+
+              LinearLayout c = m.card(vibePanel);
+              LinearLayout topBar = m.row(c, 0);
+              m.slot(
+                  topBar,
+                  m.txt(
+                      directorPhoto != null
+                          ? "角色 / 画风精准参考"
+                          : "Vibe 传递 (" + vibeList.size() + " / 16)",
+                      16,
+                      m.TEXT,
+                      true),
+                  1,
+                  0);
+              if (directorPhoto == null && !vibeList.isEmpty()) {
+                topBar.addView(m.action("导出包", this::openBundleExportDialog));
+              }
+              LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(-2, -2);
+              clrLp.leftMargin = m.dp(6);
+              topBar.addView(
+                  m.action(
+                      "清空",
+                      () -> {
+                        directorPhoto = null;
+                        vibeList.clear();
+                        renderVibePanel();
+                      }),
+                  clrLp);
+
+              refModeBtn =
+                  m.action(
+                      REF_MODES[refMode] + "  ▾",
+                      () ->
+                          m.choose(
+                              "选择参考模式",
+                              REF_MODES,
+                              refMode,
+                              idx -> {
+                                if (idx < 3 && !vibeList.isEmpty() && directorPhoto == null) {
+                                  m.toast("Vibe 列表仅适用 Vibe 氛围迁移模式；如需精准参考请先清空列表再选单图");
+                                  return;
+                                }
+                                refMode = idx;
+                                renderVibePanel();
+                              }));
+              m.add(c, refModeBtn, 8);
+
+              if (directorPhoto != null) {
+                m.preview(c, directorPhoto, 148);
+                vibeStrength = m.slider(c, "参考强度 (Strength)", 100, 100, 1, 100);
+                vibeInfo = m.slider(c, "特征还原保真度 (Fidelity)", 100, 100, 1, 100);
+                m.note(c, "适用 V4.5 / V5 模型；若选择 V4 或 V3 将自动回退为 Vibe 氛围迁移。");
+                return;
+              }
+
+              if (curModel.startsWith("nai-diffusion-5")) {
+                TextView v5Warn = m.note(c, "⚠ 提示：NovelAI 官方 V5 模型暂不响应 Vibe 卡片（建议使用 V4.5 / V4 模型，或改用上方「精准参考」模式）。");
+                v5Warn.setTextColor(m.GOLD);
+              }
+
+              if (!"nai-diffusion-3".equals(curModel)) {
+                normalizeVibeBox = check("自动归一化多 Vibe 参考强度 (Normalize Strengths)", normalizeVibes);
+                normalizeVibeBox.setOnCheckedChangeListener((v, b) -> normalizeVibes = b);
+                m.add(c, normalizeVibeBox, 8);
+              }
+
+              for (int i = 0; i < vibeList.size(); i++) {
+                final int idx = i;
+                final VibeStore.VibeEntry ve = vibeList.get(i);
+                LinearLayout item = m.box(false);
+                item.setBackground(m.bg(m.BOX, 12, m.BORDER));
+                m.pad(item, 10, 10);
+                m.add(c, item, 8);
+
+                LinearLayout head = m.row(item, 0);
+                if (ve.thumb != null) {
+                  ImageView iv = new ImageView(m);
+                  iv.setImageBitmap(ve.thumb);
+                  iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  iv.setBackground(m.bg(m.PANEL, 8, 0));
+                  iv.setClipToOutline(true);
+                  head.addView(iv, m.dp(44), m.dp(44));
+                }
+                LinearLayout titleBox = m.box(false);
+                m.slot(head, titleBox, 1, ve.thumb != null ? 8 : 0);
+                m.add(titleBox, m.txt(ve.label, 14, m.TEXT, true), 0);
+
+                final TextView badgeTxt = m.txt("", 12, m.GOLD, false);
+                Runnable refreshBadge =
+                    () -> {
+                      String activeM = Main.MODELS[m.model];
+                      if (ve.isModelMismatched(activeM)) {
+                        badgeTxt.setText("⚠ 纯编码仅含 [" + ve.availableModelsLabel() + "] · 无原图重编码");
+                        badgeTxt.setTextColor(m.GOLD);
+                      } else if (ve.hasEncodingForCurrentSetting(activeM)) {
+                        badgeTxt.setText(
+                            "✓ 已匹配预编码 ("
+                                + ("nai-diffusion-3".equals(activeM) ? "V3直传 · 0 点数" : "免 2 Anlas 编码费")
+                                + ")");
+                        badgeTxt.setTextColor(m.GOLD);
+                      } else {
+                        badgeTxt.setText("⚡ 当前提取度待编码 (官方首次消耗 2 Anlas，自动缓存)");
+                        badgeTxt.setTextColor(m.MUTED);
+                      }
+                    };
+                refreshBadge.run();
+                m.add(titleBox, badgeTxt, 2);
+
+                if (!ve.encodings.isEmpty()) {
+                  head.addView(
+                      m.action(
+                          "导出",
+                          () -> {
+                            String[] eOpts = {"完整 .naiv4vibe (含原图)", "纯编码 .naiv4vibe (Export as Encodings)"};
+                            m.choose(
+                                "导出单个 .naiv4vibe",
+                                eOpts,
+                                ve.hasRawImage() ? 0 : 1,
+                                pick -> {
+                                  try {
+                                    VibeStore.exportNaiv4Vibe(m, ve, Main.MODELS[m.model], pick == 1);
+                                    m.toast("已导出到 下载/小狗画室 (.naiv4vibe)");
+                                  } catch (Exception ex) {
+                                    m.toast(ex.getMessage());
+                                  }
+                                });
+                          }));
+                }
+
+                LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(-2, -2);
+                delLp.leftMargin = m.dp(5);
+                head.addView(
+                    m.action(
+                        "移除",
+                        () -> {
+                          vibeList.remove(idx);
+                          renderVibePanel();
+                        }),
+                    delLp);
+
+                if (ve.isModelMismatched(curModel)) {
+                  int targetIdx = ve.suggestedModelIndex();
+                  if (targetIdx >= 0 && targetIdx != m.model) {
+                    m.add(
+                        item,
+                        m.action(
+                            "⇄ 一键切换生图模型至 " + Main.NAMES[targetIdx],
+                            () -> {
+                              m.model = targetIdx;
+                              m.refreshGen();
+                              renderVibePanel();
+                            }),
+                        6);
+                  }
+                }
+
+                // 参考强度 + 正反向切换
+                LinearLayout strHead = m.row(item, 8);
+                boolean negSign = ve.strength < 0;
+                int absStr = Math.max(0, Math.min(100, (int) Math.round(Math.abs(ve.strength) * 100)));
+                final TextView strValTxt = m.txt(String.format(Locale.ROOT, "%.2f", ve.strength), 14, m.GOLD, true);
+                m.slot(strHead, m.txt("参考强度 (Reference Strength)", 13, m.TEXT, false), 1, 0);
+                TextView signBtn =
+                    m.button(
+                        negSign ? "反向 (-)" : "正向 (+)",
+                        m.SOFT,
+                        m.LILAC,
+                        () -> {
+                          ve.strength = -ve.strength;
+                          if (ve.strength == 0) ve.strength = -0.5;
+                          renderVibePanel();
+                        });
+                signBtn.setMinHeight(m.dp(30));
+                signBtn.setTextSize(11);
+                strHead.addView(signBtn);
+                LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(-2, -2);
+                svLp.leftMargin = m.dp(8);
+                strHead.addView(strValTxt, svLp);
+
+                SeekBar strBar = new SeekBar(m);
+                strBar.setMin(0);
+                strBar.setMax(100);
+                strBar.setProgress(absStr);
+                strBar.setProgressTintList(ColorStateList.valueOf(m.LILAC));
+                strBar.setThumbTintList(ColorStateList.valueOf(m.LILAC));
+                strBar.setOnSeekBarChangeListener(
+                    new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean u) {
+                        double sign = ve.strength < 0 ? -1.0 : 1.0;
+                        ve.strength = sign * (p / 100.0);
+                        strValTxt.setText(String.format(Locale.ROOT, "%.2f", ve.strength));
+                      }
+
+                      public void onStartTrackingTouch(SeekBar s) {}
+
+                      public void onStopTrackingTouch(SeekBar s) {}
+                    });
+                m.add(item, strBar, 2);
+
+                // 已预编码提取度快捷档位栏
+                ArrayList<Double> cachedInfos = ve.cachedInfoValues(curModel);
+                if (cachedInfos.size() > 1 || (!ve.hasRawImage() && cachedInfos.size() == 1)) {
+                  LinearLayout chips = m.row(item, 6);
+                  chips.addView(m.txt("免扣费档位：", 12, m.MUTED, false));
+                  for (int cIdx = 0; cIdx < Math.min(4, cachedInfos.size()); cIdx++) {
+                    final double cVal = cachedInfos.get(cIdx);
+                    boolean activeChip = Math.abs(cVal - ve.infoExtracted) < 0.006;
+                    TextView chip =
+                        m.button(
+                            VibeStore.fmtInfo(cVal),
+                            activeChip ? m.GOLD : m.SOFT,
+                            activeChip ? m.BG : m.LILAC,
+                            () -> {
+                              ve.infoExtracted = cVal;
+                              renderVibePanel();
+                            });
+                    chip.setMinHeight(m.dp(30));
+                    chip.setTextSize(12);
+                    m.slot(chips, chip, 1, 5);
+                  }
+                }
+
+                if (ve.hasRawImage()) {
+                  SeekBar infoBar =
+                      m.slider(
+                          item,
+                          "信息提取度 (Info Extracted)",
+                          100,
+                          Math.max(1, (int) Math.round(ve.infoExtracted * 100)),
+                          1,
+                          100);
+                  infoBar.setOnSeekBarChangeListener(
+                      new SeekBar.OnSeekBarChangeListener() {
+                        public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          ve.infoExtracted = p / 100.0;
+                          int idxInParent = item.indexOfChild(infoBar);
+                          if (idxInParent > 0 && item.getChildAt(idxInParent - 1) instanceof LinearLayout) {
+                            TextView num = (TextView) ((LinearLayout) item.getChildAt(idxInParent - 1)).getChildAt(1);
+                            num.setText(String.valueOf(p / 100f));
+                          }
+                          refreshBadge.run();
+                        }
+
+                        public void onStartTrackingTouch(SeekBar s) {}
+
+                        public void onStopTrackingTouch(SeekBar s) {}
+                      });
+                } else {
+                  m.note(
+                      item,
+                      "纯编码 Vibe（不含原图像素），官网规则锁定信息提取度为 "
+                          + VibeStore.fmtInfo(ve.infoExtracted));
+                }
+              }
+
+              LinearLayout addRow = m.row(c, 8);
+              m.slot(addRow, m.action("＋ 添加图片/含Vibe原图", () -> m.pickFile(55)), 1, 0);
+              m.slot(addRow, m.action("📂 导入文件 (.naiv4vibe)", this::openVibeFilePicker), 1, 6);
+            }
+
+            void clearMask() {
+              maskBase64 = null;
+            }
+
+            void attachInpaintTools(LinearLayout refCard, Photo p) {
+              LinearLayout r = m.row(refCard, 8);
+              m.slot(r, m.action("🖌 涂抹局部重绘蒙版", () -> openInpaint(p)), 1, 0);
+              TextView clearBtn =
+                  m.action(
+                      "清除蒙版",
+                      () -> {
+                        maskBase64 = null;
+                        if (maskNote != null) maskNote.setText("当前模式：普通图生图（未附加局部蒙版）");
+                      });
+              m.slot(r, clearBtn, 1, 8);
+              maskNote =
+                  m.note(
+                      refCard,
+                      maskBase64 == null ? "当前模式：普通图生图（未附加局部蒙版）" : "✓ 已附加局部重绘蒙版（将调用 Inpainting）");
+            }
+
+            void openInpaint(Photo p) {
+              int w = m.num(m.width), h = m.num(m.height);
+              if (w < 64 || h < 64 || w > 4096 || h > 4096 || w % 64 != 0 || h % 64 != 0) {
+                m.toast("请先在下方设置 64 倍数的有效生图宽高");
+                return;
+              }
+              m.task(
+                  "准备蒙版画布",
+                  () -> {
+                    byte[] png = Base64.decode(p.forGeneration(w, h), 2);
+                    Bitmap crop = BitmapFactory.decodeByteArray(png, 0, png.length);
+                    return () ->
+                        new InpaintDialog(
+                                m,
+                                crop,
+                                w,
+                                h,
+                                (b64, preview) -> {
+                                  maskBase64 = b64;
+                                  if (maskNote != null) {
+                                    maskNote.setText(
+                                        b64 == null
+                                            ? "当前模式：普通图生图（未附加局部蒙版）"
+                                            : "✓ 已附加局部重绘蒙版（将调用 Inpainting）");
+                                  }
+                                })
+                            .show();
+                  });
+            }
+
+            void attachSamplingExtras(LinearLayout adv) {
+              varietyBox = check("Variety+ (多样性增强 / Skip CFG)", false);
+              m.add(adv, varietyBox, 10);
+              smContainer = m.box(false);
+              smBox = check("SMEA 高分辨率优化 (V3 专用)", false);
+              smDynBox = check("SMEA DYN 动态优化 (需开启 SMEA)", false);
+              m.add(smContainer, smBox, 4);
+              m.add(smContainer, smDynBox, 2);
+              m.add(adv, smContainer, 0);
+
+              batchCountBtn =
+                  m.action(
+                      "连续抽卡：每次 1 张  ▾",
+                      () -> {
+                        String[] labels = new String[BATCH_COUNTS.length];
+                        int cur = 0;
+                        for (int i = 0; i < BATCH_COUNTS.length; i++) {
+                          labels[i] = "连续生成 " + BATCH_COUNTS[i] + " 张";
+                          if (BATCH_COUNTS[i] == batchCount) cur = i;
+                        }
+                        m.choose(
+                            "连续抽卡张数",
+                            labels,
+                            cur,
+                            idx -> {
+                              batchCount = BATCH_COUNTS[idx];
+                              batchCountBtn.setText("连续抽卡：每次 " + batchCount + " 张  ▾");
+                            });
+                      });
+              m.add(adv, batchCountBtn, 10);
+
+              autoSaveBox = check("生成后自动保存原图到手机相册", m.prefs.getBoolean("autoSave", false));
+              autoSaveBox.setOnCheckedChangeListener(
+                  (v, b) -> m.prefs.edit().putBoolean("autoSave", b).apply());
+              m.add(adv, autoSaveBox, 8);
+
+              stripModeBtn = m.action("", this::chooseStripMode);
+              m.add(adv, stripModeBtn, 8);
+              updateStripBtn();
+            }
+
+            void chooseStripMode() {
+              m.choose(
+                  "生图结果元数据与 Vibe 隐私处理",
+                  STRIP_MODES,
+                  getStripMode(),
+                  idx -> {
+                    m.prefs.edit().putInt("stripMode", idx).apply();
+                    updateStripBtn();
+                  });
+            }
+
+            void updateStripBtn() {
+              if (stripModeBtn == null) return;
+              int modeIdx = getStripMode();
+              String shortLabel =
+                  modeIdx == 0
+                      ? "成图元数据：保留全部信息  ▾"
+                      : modeIdx == 1
+                          ? "成图元数据：自动抹除 Vibe 数据  ▾"
+                          : "成图元数据：完全抹除 Vibe 与提示词  ▾";
+              stripModeBtn.setText(shortLabel);
+            }
+
+            void attachPickerSetting(LinearLayout settingsPage) {
+              LinearLayout c = m.card(settingsPage);
+              m.title(c, "相册选图与隐私抹除");
+              pickerModeBtn = m.action("", this::togglePickerMode);
+              m.add(c, pickerModeBtn, 10);
+              updatePickerBtn();
+
+              ignoreImportVibeBox =
+                  check("「解析」回填参数时自动忽略原图自带的 Vibe", m.prefs.getBoolean("ignoreImportVibe", true));
+              ignoreImportVibeBox.setOnCheckedChangeListener(
+                  (v, b) -> m.prefs.edit().putBoolean("ignoreImportVibe", b).apply());
+              m.add(c, ignoreImportVibeBox, 8);
+
+              m.note(
+                  c,
+                  "小米澎湃OS / MIUI 用户建议保持「使用应用内相册」，并在手机设置 → 应用信息 → 权限管理中将「照片和视频」设为「始终允许」，即可秒开大图网格相册。");
+            }
+
+            void togglePickerMode() {
+              String[] opts = {"直接调用安卓原生相册", "使用小狗画室应用内相册（小米系统推荐）"};
+              int cur = m.prefs.getBoolean("useNativeGallery", false) ? 0 : 1;
+              m.choose(
+                  "选择默认选图方式",
+                  opts,
+                  cur,
+                  i -> {
+                    m.prefs.edit().putBoolean("useNativeGallery", i == 0).apply();
+                    updatePickerBtn();
+                  });
+            }
+
+            void updatePickerBtn() {
+              if (pickerModeBtn == null) return;
+              boolean nativeMode = m.prefs.getBoolean("useNativeGallery", false);
+              pickerModeBtn.setText(nativeMode ? "当前：直接调用安卓原生相册  ▾" : "当前：使用应用内相册  ▾");
+            }
+
+            void onRefreshGen() {
+              if (anlasBtn != null) m.show(anlasBtn, m.mode == 0);
+              if (smContainer != null) m.show(smContainer, m.model == 6);
+              if (vibePanel != null) {
+                m.show(vibePanel, m.mode != 2);
+                if (m.mode != 2 && (!vibeList.isEmpty() || directorPhoto != null)) renderVibePanel();
+              }
+            }
+
+            void enrichDraft(JSONObject d) throws JSONException {
+              if (qualityBox != null) d.put("qualityToggle", qualityBox.isChecked());
+              d.put("ucPreset", ucPreset);
+              if (coordsBox != null) d.put("use_coords", coordsBox.isChecked());
+              if (varietyBox != null) d.put("variety", varietyBox.isChecked());
+              if (smBox != null) d.put("sm", smBox.isChecked());
+              if (smDynBox != null) d.put("sm_dyn", smDynBox.isChecked());
+              JSONArray cs = d.optJSONArray("chars");
+              if (cs != null && m.chars != null) {
+                int idx = 0;
+                for (int i = 0; i < m.chars.getChildCount() && idx < cs.length(); i++) {
+                  EditText[] a = (EditText[]) m.chars.getChildAt(i).getTag();
+                  if (!m.val(a[0]).isEmpty() || !m.val(a[1]).isEmpty()) {
+                    String cell = a[0].getTag() instanceof String ? (String) a[0].getTag() : "C3";
+                    cs.getJSONObject(idx++).put("posCell", cell);
+                  }
+                }
+              }
+            }
+
+            void applyExtra(JSONObject f) {
+              if (qualityBox != null) qualityBox.setChecked(f.optBoolean("qualityToggle", false));
+              ucPreset = Math.max(0, Math.min(3, f.optInt("ucPreset", 3)));
+              if (ucBtn != null) ucBtn.setText("负面词预设：" + UC_NAMES[ucPreset] + "  ▾");
+              if (coordsBox != null) coordsBox.setChecked(f.optBoolean("use_coords", false));
+              if (varietyBox != null) varietyBox.setChecked(f.optBoolean("variety", false));
+              if (smBox != null) smBox.setChecked(f.optBoolean("sm", false));
+              if (smDynBox != null) smDynBox.setChecked(f.optBoolean("sm_dyn", false));
+              refreshCharLabels();
+            }
+
+            static String encodePngBase64(Photo p) throws Exception {
+              if ("image/png".equals(p.mime) && p.bytes.length <= 4 * Api.MB) {
+                return Base64.encodeToString(p.bytes, 2);
+              }
+              ByteArrayOutputStream out = new ByteArrayOutputStream();
+              if (!p.thumb.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                throw new java.io.IOException("参考图编码失败");
+              }
+              return Base64.encodeToString(out.toByteArray(), 2);
+            }
+
+            void runGenerate(
+                String url,
+                String token,
+                String host,
+                JSONObject baseDraft,
+                Photo ref,
+                double power,
+                double extra) {
+              final int total = Math.max(1, batchCount);
+              final boolean seedWasEmpty = m.val(m.seed).isEmpty();
+              final boolean autoSave = autoSaveBox != null && autoSaveBox.isChecked();
+              final int stripMode = getStripMode();
+              final Photo dirPhoto = m.mode == 2 ? null : directorPhoto;
+              final ArrayList<VibeStore.VibeEntry> activeVibes =
+                  m.mode == 2 ? new ArrayList<>() : new ArrayList<>(vibeList);
+              final boolean normVibeFlag = normalizeVibes;
+              final int chosenRefMode = refMode;
+              final double strVal =
+                  dirPhoto == null || vibeStrength == null ? 0.6 : vibeStrength.getProgress() / 100d;
+              final double infoVal =
+                  dirPhoto == null || vibeInfo == null ? 1.0 : vibeInfo.getProgress() / 100d;
+              final String activeMask = maskBase64;
+              final String openModelName = m.val(m.omodel);
+
+              Main.Job job =
+                  () -> {
+                    Photo lastPhoto = null;
+                    JSONObject lastDraft = null;
+                    boolean allRecorded = true;
+                    int done = 0, savedToAlbum = 0;
+                    String cachedDirectorB64 = null;
+
+                    for (int i = 0; i < total; i++) {
+                      if (i > 0 && (m.stopRequested || Thread.currentThread().isInterrupted())) break;
+                      if (total > 1) m.reportProgress("正在生成 (" + host + ")", i + 1, total);
+
+                      JSONObject iterDraft = new JSONObject(baseDraft.toString());
+                      if (i > 0 && seedWasEmpty) iterDraft.put("seed", "");
+                      if (m.mode == 2) iterDraft.put("model", openModelName);
+
+                      JSONObject req = Api.body(iterDraft, m.mode == 2);
+                      if (m.mode == 2) {
+                        for (String k :
+                            new String[] {
+                              "seed", "steps", "scale", "cfg_rescale", "negative", "sampler",
+                              "noise_schedule", "chars"
+                            }) iterDraft.remove(k);
+                      } else {
+                        iterDraft.remove("openModel");
+                      }
+
+                      if (ref != null) {
+                        JSONObject params = req.getJSONObject("parameters");
+                        String image = ref.forGeneration(params.getInt("width"), params.getInt("height"));
+                        Api.attach(req, image, power, extra, activeMask);
+                        iterDraft.put("fromImage", true);
+                      }
+
+                      if (dirPhoto != null) {
+                        String curModel = req.optString("model", "");
+                        boolean supportsDirector =
+                            curModel.startsWith("nai-diffusion-4-5") || curModel.startsWith("nai-diffusion-5");
+                        if (chosenRefMode < 3 && supportsDirector) {
+                          if (cachedDirectorB64 == null) cachedDirectorB64 = dirPhoto.forDirectorRef();
+                          Api.attachDirectorRef(
+                              req, cachedDirectorB64, REF_TYPES[chosenRefMode], strVal, infoVal);
+                        } else {
+                          VibeStore.VibeEntry temp = new VibeStore.VibeEntry();
+                          temp.rawImageB64 = encodePngBase64(dirPhoto);
+                          temp.imageHash = VibeStore.sha256Short(temp.rawImageB64);
+                          temp.infoExtracted = infoVal;
+                          temp.strength = strVal;
+                          Api.attachVibes(url, token, req, Collections.singletonList(temp));
+                        }
+                      } else if (!activeVibes.isEmpty()) {
+                        Api.attachVibes(url, token, req, activeVibes);
+                        String curModel = req.optString("model", "");
+                        if (!"nai-diffusion-3".equals(curModel)) {
+                          req.getJSONObject("parameters")
+                              .put("normalize_reference_strength_multiple", normVibeFlag);
+                        }
+                      }
+
+                      byte[] rawImageBytes = Api.extract(Api.http(url, token, req));
+                      byte[] finalBytes = VibeStore.sanitizePng(rawImageBytes, stripMode);
+                      Photo ph = new Photo(finalBytes);
+
+                      if (!m.record(ph, iterDraft)) allRecorded = false;
+                      if (autoSave) {
+                        try {
+                          Photo.save(m, ph.mime, ph.bytes, null, 100);
+                          savedToAlbum++;
+                        } catch (Exception ignored) {
+                        }
+                      }
+                      lastPhoto = ph;
+                      lastDraft = iterDraft;
+                      done++;
+                    }
+
+                    final Photo finalPhoto = lastPhoto;
+                    final JSONObject finalDraft = lastDraft;
+                    final boolean recOk = allRecorded;
+                    final int finalDone = done, finalSaved = savedToAlbum;
+                    return () -> {
+                      renderVibePanel();
+                      if (finalPhoto != null) {
+                        m.displayResult(finalPhoto, finalDraft);
+                        m.showHistory();
+                      }
+                      if (m.mode == 0) refreshAnlas(false);
+                      if (!recOk) m.toast("部分历史记录写入失败，请及时保存原图");
+                      else if (total > 1 || finalSaved > 0) {
+                        m.toast(
+                            "已完成 "
+                                + finalDone
+                                + " 张"
+                                + (finalSaved > 0 ? " · 已自动保存 " + finalSaved + " 张到相册" : ""));
+                      }
+                    };
+                  };
+
+              if (total > 1) m.beginBatch("正在生成  1 / " + total, job);
+              else m.task("正在生成  ·  " + host, job);
+            }
+          }
+          '''
+          studio_plus = "\n".join(line[10:] if line.startswith("          ") else line for line in studio_plus.splitlines())
+          with open("src/StudioPlus.java", "w", encoding="utf-8") as f:
+              f.write(studio_plus.lstrip() + "\n")
+
+          # 8. Main.java -> 把「转图」升级为「工具箱」，拆分「转换图片格式」和「高清图片」两个单独可选项与独立设置页
+          with open("src/Main.java", "r", encoding="utf-8") as f:
+              m = f.read()
+
+          m = m.replace(
+              'static final String[] PAGES = {"生图", "解析", "转图", "设置"};',
+              'static final String[] PAGES = {"生图", "解析", "工具箱", "设置"};'
+          )
+          m = m.replace(
+              "final StudioPlus plus = new StudioPlus(this);",
+              "final StudioPlus plus = new StudioPlus(this);\n  final HdStudio hdStudio = new HdStudio(this);\n  int toolMode = 0;"
+          )
+          m = m.replace(
+              'prefs = getSharedPreferences("studio", 0);',
+              'VibeStore.initCache(getFilesDir());\n    prefs = getSharedPreferences("studio", 0);'
+          )
+          m = m.replace("小狗画室  1.3.4", "小狗画室  1.3.5")
+
+          # 工具箱专属图标
+          old_glyph2 = '''      } else if (icon == 2) {
+                  c.drawRoundRect(3, 3, 21, 21, 4, 4, p);
+                  c.drawCircle(8.5f, 8.5f, 1.6f, p);
+                  a.moveTo(4, 18);
+                  a.lineTo(10, 12);
+                  a.lineTo(13, 15);
+                  a.lineTo(17, 11);
+                  a.lineTo(21, 15);
+                  c.drawPath(a, p);'''
+          old_glyph2 = "\n".join(line[10:] if line.startswith("          ") else line for line in old_glyph2.splitlines())
+          new_glyph2 = '''      } else if (icon == 2) {
+        c.drawRoundRect(3, 8, 21, 20, 3, 3, p);
+        a.moveTo(9, 8);
+        a.lineTo(9, 5.2f);
+        a.quadTo(9, 4, 10.2f, 4);
+        a.lineTo(13.8f, 4);
+        a.quadTo(15, 4, 15, 5.2f);
+        a.lineTo(15, 8);
+        c.drawPath(a, p);
+        c.drawLine(3, 13.5f, 10.5f, 13.5f, p);
+        c.drawLine(13.5f, 13.5f, 21, 13.5f, p);
+        c.drawRoundRect(10.5f, 12, 13.5f, 15, 1, 1, p);'''
+          assert old_glyph2 in m, "glyph2 anchor missing"
+          m = m.replace(old_glyph2, new_glyph2, 1)
+
+          # 底部导航点击「工具箱」回到双选项页
+          old_nav_tap = '''      item.setOnClickListener(
+                    v -> {
+                      if (page == j) scroll[j].smoothScrollTo(0, 0);
+                      else go(j);
+                    });'''
+          old_nav_tap = "\n".join(line[10:] if line.startswith("          ") else line for line in old_nav_tap.splitlines())
+          new_nav_tap = '''      item.setOnClickListener(
+          v -> {
+            if (page == j) {
+              if (j == 2 && toolMode != 0) {
+                toolMode = 0;
+                refreshPhoto();
+              }
+              scroll[j].smoothScrollTo(0, 0);
+            } else go(j);
+          });'''
+          assert old_nav_tap in m, "nav_tap anchor missing"
+          m = m.replace(old_nav_tap, new_nav_tap, 1)
+
+          # 返回键优先从子工具退回「工具箱」首页
+          old_back = '''  @Override
+            public void onBackPressed() {
+              if (!busy) {
+                if (page != 0) go(0);
+                else super.onBackPressed();
+              }
+            }'''
+          old_back = "\n".join(line[10:] if line.startswith("          ") else line for line in old_back.splitlines())
+          new_back = '''  @Override
+  public void onBackPressed() {
+    if (!busy) {
+      if (page == 2 && toolMode != 0) {
+        toolMode = 0;
+        refreshPhoto();
+        scroll[2].scrollTo(0, 0);
+      } else if (page != 0) go(0);
+      else super.onBackPressed();
+    }
+  }'''
+          assert old_back in m, "back anchor missing"
+          m = m.replace(old_back, new_back, 1)
+
+          # 模型识别增强
+          m = m.replace(
+              'int x = Arrays.asList(MODELS).indexOf(f.optString("model"));',
+              'int x = VibeStore.modelIndexFromAny(f.optString("model"));\n    if (x < 0) x = Arrays.asList(MODELS).indexOf(f.optString("model"));'
+          )
+
+          # 生图结果卡片直达按钮拆分为：解析图片 | 转换格式 | 高清图片
+          old_res_card = '''    add(card, action("✦  画质修复 · 本地清晰度增强（对比模式）", () -> new HdDialog(this, ph).show()), 8);
+              LinearLayout b = row(card, 8);
+              slot(b, action("解析图片", () -> loadPhoto(ph, 1)), 1, 0);
+              slot(b, action("格式与缩放", () -> loadPhoto(ph, 2)), 1, 8);'''
+          old_res_card = "\n".join(line[10:] if line.startswith("          ") else line for line in old_res_card.splitlines())
+          new_res_card = '''    LinearLayout b = row(card, 8);
+    slot(b, action("解析图片", () -> loadPhoto(ph, 1)), 1, 0);
+    slot(b, action("转换格式", () -> loadPhoto(ph, 2)), 1, 6);
+    slot(b, action("高清图片", () -> openHdTool(ph)), 1, 6);'''
+          assert old_res_card in m, "res_card anchor missing"
+          m = m.replace(old_res_card, new_res_card, 1)
+
+          # 多文件 Vibe 导入
+          m = m.replace(
+              "if (!uris.isEmpty()) plus.handleVibeFileUri(uris.iterator().next());",
+              "if (!uris.isEmpty()) plus.handleVibeUris(uris);"
+          )
+
+          # req == 57 进入独立「高清图片」设置页面
+          m = m.replace(
+              "new HdDialog(this, ph).show();",
+              "openHdTool(ph);"
+          )
+
+          # 升级 loadPhoto 与 refreshPhoto 为工具箱双独立选项架构
+          old_refresh_block = '''  void loadPhoto(Photo ph, int n) {
+              batchMode = false;
+              photo = ph;
+              refreshPhoto();
+              go(n);
+              scroll[n].scrollTo(0, 0);
+            }
+
+            void refreshPhoto() {
+              for (int j = 1; j <= 2; j++) {
+                LinearLayout l = pages[j];
+                l.removeAllViews();
+                if (j == 2) {
+                  batchTabs(l);
+                  if (batchMode) {
+                    batchScreen(l);
+                    continue;
+                  }
+                }
+                LinearLayout c = card(l);
+                LinearLayout bar = row(c, 0);
+                slot(bar, txt(j == 1 ? "图片数据解析" : "格式与尺寸", 18, TEXT, true), 1, 0);
+                if (photo == null) {
+                  LinearLayout hint = box(false);
+                  pad(hint, 16, 26);
+                  hint.setGravity(Gravity.CENTER);
+                  hint.setBackground(bg(BOX, 14, BORDER));
+                  hint.addView(new Glyph(j, LILAC), dp(50), dp(50));
+                  TextView t = txt(j == 1 ? "选择一张原始图片" : "选择要处理的图片", 16, TEXT, true);
+                  t.setGravity(Gravity.CENTER);
+                  add(hint, t, 16);
+                  TextView desc = note(hint, j == 1 ? "读取提示词、模型、角色站位、种子和采样设置" : "PNG  /  JPG  /  WebP");
+                  desc.setGravity(Gravity.CENTER);
+                  add(c, hint, 16);
+                  add(c, primary("打开手机相册", this::pick), 14);
+                  if (j == 2) add(c, action("✦  画质修复 · 本地清晰度增强（左右对比）", () -> pickFile(57)), 9);
+                  note(
+                      c,
+                      j == 1
+                          ? "支持 NovelAI PNG 文本与透明通道，以及部分图片的 EXIF、Stable Diffusion 参数。截图或社交平台压缩可能清除数据。"
+                          : "按比例放大、缩小或自定义宽高。使用本地插值缩放，可离线处理。");
+                  note(l, "原图仅在本机读取  ·  单个文件不超过 32 MB");
+                } else {
+                  bar.addView(action("换一张", this::pick));
+                  preview(c, photo, 200);
+                  if (j == 1) {
+                    analyse = card(l);
+                    showMeta();
+                  } else {
+                    convert = card(l);
+                    conversion();
+                  }
+                  add(
+                      l,
+                      action(
+                          "移除当前图片",
+                          () -> {
+                            photo = null;
+                            refreshPhoto();
+                          }),
+                      12);
+                }
+              }
+            }'''
+          old_refresh_block = "\n".join(line[10:] if line.startswith("          ") else line for line in old_refresh_block.splitlines())
+
+          new_refresh_block = '''  void openHdTool(Photo ph) {
+    toolMode = 2;
+    hdStudio.setPhoto(ph);
+    refreshPhoto();
+    go(2);
+    scroll[2].scrollTo(0, 0);
+  }
+
+  void loadPhoto(Photo ph, int n) {
+    batchMode = false;
+    if (n == 2) toolMode = 1;
+    photo = ph;
+    refreshPhoto();
+    go(n);
+    scroll[n].scrollTo(0, 0);
+  }
+
+  void renderToolSubHeader(LinearLayout l, int current) {
+    LinearLayout navRow = row(l, 6);
+    navRow.addView(
+        action(
+            "‹ 工具箱",
+            () -> {
+              toolMode = 0;
+              refreshPhoto();
+              scroll[2].scrollTo(0, 0);
+            }));
+    TextView headTxt = txt(current == 1 ? "转换图片格式" : "高清图片", 16, TEXT, true);
+    headTxt.setGravity(Gravity.CENTER);
+    slot(navRow, headTxt, 1, 6);
+    navRow.addView(
+        action(
+            current == 1 ? "高清图片 ›" : "转换格式 ›",
+            () -> {
+              toolMode = current == 1 ? 2 : 1;
+              refreshPhoto();
+              scroll[2].scrollTo(0, 0);
+            }));
+  }
+
+  void renderToolboxHome(LinearLayout l) {
+    LinearLayout intro = card(l);
+    title(intro, "图像工具箱");
+    note(intro, "请选择要使用的独立本地工具（全程在手机离线运行，不消耗点数）：");
+
+    LinearLayout optConvert = card(l);
+    LinearLayout r1 = row(optConvert, 0);
+    slot(r1, txt("转换图片格式", 18, TEXT, true), 1, 0);
+    r1.addView(txt("独立工具  ›", 13, LILAC, true));
+    note(optConvert, "支持单张或按规则批量转换 PNG / JPG / WebP，自定义宽高像素缩放、比例锁定与文件 KB 体积上限。");
+    add(
+        optConvert,
+        primary(
+            "进入「转换图片格式」",
+            () -> {
+              toolMode = 1;
+              refreshPhoto();
+              scroll[2].scrollTo(0, 0);
+            }),
+        12);
+
+    LinearLayout optHd = card(l);
+    LinearLayout r2 = row(optHd, 0);
+    slot(r2, txt("高清图片", 18, TEXT, true), 1, 0);
+    r2.addView(txt("独立工具  ›", 13, GOLD, true));
+    note(optHd, "单独的高清化参数设置页：支持 4 档二次元预设、1×/1.5×/2× 放大倍率、净肤降噪、线稿防白边锐化、通透对比与实时左右滑动对比。");
+    add(
+        optHd,
+        primary(
+            "进入「高清图片」设置页",
+            () -> {
+              toolMode = 2;
+              refreshPhoto();
+              scroll[2].scrollTo(0, 0);
+            }),
+        12);
+  }
+
+  void refreshPhoto() {
+    for (int j = 1; j <= 2; j++) {
+      LinearLayout l = pages[j];
+      l.removeAllViews();
+      if (j == 2) {
+        if (toolMode == 0) {
+          renderToolboxHome(l);
+          continue;
+        }
+        renderToolSubHeader(l, toolMode);
+        if (toolMode == 2) {
+          hdStudio.renderPage(l);
+          continue;
+        }
+        batchTabs(l);
+        if (batchMode) {
+          batchScreen(l);
+          continue;
+        }
+      }
+      LinearLayout c = card(l);
+      LinearLayout bar = row(c, 0);
+      slot(bar, txt(j == 1 ? "图片数据解析" : "格式与尺寸转换", 18, TEXT, true), 1, 0);
+      if (photo == null) {
+        LinearLayout hint = box(false);
+        pad(hint, 16, 26);
+        hint.setGravity(Gravity.CENTER);
+        hint.setBackground(bg(BOX, 14, BORDER));
+        hint.addView(new Glyph(j, LILAC), dp(50), dp(50));
+        TextView t = txt(j == 1 ? "选择一张原始图片" : "选择要转换格式的图片", 16, TEXT, true);
+        t.setGravity(Gravity.CENTER);
+        add(hint, t, 16);
+        TextView desc = note(hint, j == 1 ? "读取提示词、模型、角色站位、Vibe 和采样设置" : "PNG  /  JPG  /  WebP");
+        desc.setGravity(Gravity.CENTER);
+        add(c, hint, 16);
+        add(c, primary("打开手机相册", this::pick), 14);
+        note(
+            c,
+            j == 1
+                ? "支持 NovelAI PNG 文本、内嵌 Vibe 与透明通道，以及部分图片的 EXIF、Stable Diffusion 参数。"
+                : "按比例放大、缩小或自定义宽高。使用本地插值缩放，可离线处理。");
+        note(l, "原图仅在本机读取  ·  单个文件不超过 32 MB");
+      } else {
+        bar.addView(action("换一张", this::pick));
+        preview(c, photo, 200);
+        if (j == 1) {
+          analyse = card(l);
+          showMeta();
+        } else {
+          convert = card(l);
+          conversion();
+        }
+        add(
+            l,
+            action(
+                "移除当前图片",
+                () -> {
+                  photo = null;
+                  refreshPhoto();
+                }),
+            12);
+      }
+    }
+  }'''
+          assert old_refresh_block in m, "refreshPhoto anchor missing"
+          m = m.replace(old_refresh_block, new_refresh_block, 1)
+
+          # 恢复纯净的「转换图片格式」conversion() 卡片
+          old_conv_head = '''  void conversion() {
+              add(convert, primary("✦  画质修复 · 本地清晰度增强（左右对比）", () -> openHdTool(photo)), 0);
+              LinearLayout fh = row(convert, 12);
+              slot(fh, txt("输出格式", 16, TEXT, true), 1, 0);'''
+          old_conv_head = "\n".join(line[10:] if line.startswith("          ") else line for line in old_conv_head.splitlines())
+          assert old_conv_head in m, "conversion anchor missing"
+          m = m.replace(old_conv_head, '  void conversion() {\n    title(convert, "输出格式");', 1)
+
+          # 解析页：联动 ignoreImportVibe 设置 + 底部拆分为「转换图片格式」与「高清图片」
+          old_meta_fill = '''                } else {
+                            setReference(null);
+                            applyFields(f);
+                            toast("已导入可识别的参数，请核对模型和尺寸");
+                          }'''
+          old_meta_fill = "\n".join(line[10:] if line.startswith("          ") else line for line in old_meta_fill.splitlines())
+          new_meta_fill = '''                } else {
+                  setReference(null);
+                  applyFields(f);
+                  if (!prefs.getBoolean("ignoreImportVibe", true)) {
+                    ArrayList<VibeStore.VibeEntry> autoVibes = VibeStore.extractFromPhoto(photo, "解析图");
+                    if (!autoVibes.isEmpty()) {
+                      Boolean nf = VibeStore.extractNormalizeFlag(photo);
+                      if (nf != null) plus.normalizeVibes = nf.booleanValue();
+                      plus.applyImportedVibes(autoVibes, true);
+                    }
+                  }
+                  toast("已导入可识别的参数，请核对模型和尺寸");
+                }'''
+          assert old_meta_fill in m, "meta_fill anchor missing"
+          m = m.replace(old_meta_fill, new_meta_fill, 1)
+
+          old_meta_vibe_btn = '''    ArrayList<VibeStore.VibeEntry> embeddedVibes = VibeStore.extractFromPhoto(photo, "解析图");
+              if (!embeddedVibes.isEmpty()) {
+                add(
+                    analyse,
+                    action(
+                        "✦ 提取此图内嵌的 " + embeddedVibes.size() + " 个官网 Vibe 到生图页",
+                        () -> {
+                          if (mode == 2) {
+                            toast("OpenAI 模式不支持 Vibe");
+                            return;
+                          }
+                          plus.refMode = 3;
+                          plus.directorPhoto = null;
+                          plus.vibeList.addAll(embeddedVibes);
+                          plus.renderVibePanel();
+                          go(0);
+                          scroll[0].scrollTo(0, 0);
+                          toast("已导入 " + embeddedVibes.size() + " 个官网已编码 Vibe（免重复编码费）");
+                        }),
+                    7);
+              }'''
+          old_meta_vibe_btn = "\n".join(line[10:] if line.startswith("          ") else line for line in old_meta_vibe_btn.splitlines())
+          new_meta_vibe_btn = '''    ArrayList<VibeStore.VibeEntry> embeddedVibes = VibeStore.extractFromPhoto(photo, "解析图");
+    if (!embeddedVibes.isEmpty()) {
+      add(
+          analyse,
+          action(
+              "✦ 提取此图内嵌的 " + embeddedVibes.size() + " 个官网 Vibe (" + embeddedVibes.get(0).availableModelsLabel() + ")",
+              () -> plus.importEmbeddedFromParse(photo)),
+          7);
+    }'''
+          assert old_meta_vibe_btn in m, "meta_vibe_btn anchor missing"
+          m = m.replace(old_meta_vibe_btn, new_meta_vibe_btn, 1)
+
+          old_meta_tail = '''    add(
+                  analyse,
+                  action(
+                      "转格式或缩放",
+                      () -> {
+                        if (batchMode) {
+                          batchMode = false;
+                          refreshPhoto();
+                        }
+                        go(2);
+                      }),
+                  8);'''
+          old_meta_tail = "\n".join(line[10:] if line.startswith("          ") else line for line in old_meta_tail.splitlines())
+          new_meta_tail = '''    LinearLayout toolLinks = row(analyse, 8);
+    slot(toolLinks, action("转换图片格式", () -> loadPhoto(photo, 2)), 1, 0);
+    slot(toolLinks, action("高清图片", () -> openHdTool(photo)), 1, 8);'''
+          assert old_meta_tail in m, "meta_tail anchor missing"
+          m = m.replace(old_meta_tail, new_meta_tail, 1)
+
+          m = m.replace(
+              "            lastReport = \"\";\n            batchRefresh();\n            go(2);",
+              "            lastReport = \"\";\n            toolMode = 1;\n            batchRefresh();\n            go(2);"
+          )
+
+          # 让 HdStudio 可直接创建 Main.Glyph 图标
+          m = m.replace(
+              "    Glyph(int i, int c) {\n      super(Main.this);",
+              "    Glyph(Main host, int i, int c) {\n      this(i, c);\n    }\n\n    Glyph(int i, int c) {\n      super(Main.this);"
+          )
+
+          with open("src/Main.java", "w", encoding="utf-8") as f:
+              f.write(m)
+
+          with open("build.sh", "r", encoding="utf-8") as f:
+              bsh = f.read()
+          bsh = re.sub(r'小狗画室-1\.3\.[0-9.]+\.apk', '小狗画室-1.3.5.apk', bsh)
+          with open("build.sh", "w", encoding="utf-8") as f:
+              f.write(bsh)
+
+          # 自动打包一份 1.3.5 完整整合源码 zip 供用户留存
+          os.makedirs("out", exist_ok=True)
+          with zipfile.ZipFile("out/小狗画室-1.3.5-完整整合源码.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              for root_d, dirs, files in os.walk("."):
+                  dirs[:] = [d for d in sorted(dirs) if d not in ("out", ".git")]
+                  for fn in sorted(files):
+                      if fn.endswith(".zip") or fn.endswith(".apk"):
+                          continue
+                      full = os.path.join(root_d, fn)
+                      zf.write(full, os.path.relpath(full, "."))
+          print("✓ 已成功升级全部代码至 1.3.5！")
+          PYEOF
+          python3 /tmp/upgrade_135.py
 
       - name: 配置 Java 17
         uses: actions/setup-java@v4
@@ -65,17 +3177,19 @@ jobs:
           STOREPASS: "mistblue131key"
         run: |
           bash build.sh
-          cp -f out/Mistblue.apk "out/小狗画室-1.3.4.1.apk"
+          cp -f out/Mistblue.apk "out/小狗画室-1.3.5.apk"
 
       - name: 上传到 Actions 下载区
         uses: actions/upload-artifact@v4
         with:
-          name: 小狗画室-1.3.4.1-APK
-          path: out/小狗画室-1.3.4.1.apk
+          name: 小狗画室-1.3.5-APK与源码
+          path: |
+            out/小狗画室-1.3.5.apk
+            out/小狗画室-1.3.5-完整整合源码.zip
 
       - name: 发布到 Releases 页面
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v1.3.4.1 -y --cleanup-tag >/dev/null 2>&1 || true
-          gh release create v1.3.4.1 "out/小狗画室-1.3.4.1.apk" --title "小狗画室 1.3.4.1 纯本地超清版" --notes "点击下方 小狗画室-1.3.4.1.apk 即可直接下载安装。"
+          gh release delete v1.3.5 -y --cleanup-tag >/dev/null 2>&1 || true
+          gh release create v1.3.5 "out/小狗画室-1.3.5.apk" "out/小狗画室-1.3.5-完整整合源码.zip" --title "小狗画室 1.3.5 工具箱与原生Vibe版" --notes "点击下方 小狗画室-1.3.5.apk 即可直接下载覆盖安装（同一签名免卸载升级）。"
